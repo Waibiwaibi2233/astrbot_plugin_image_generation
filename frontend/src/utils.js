@@ -14,7 +14,18 @@ export const ASPECT_RATIOS = [
   "21:9",
 ];
 
-export const RESOLUTIONS = ["不指定", "1K", "1.5K", "2K", "4K"];
+export const RESOLUTIONS = [
+  "不指定",
+  "1K",
+  "1.5K",
+  "2K",
+  "4K",
+  "832×1216",
+  "1216×832",
+  "1024×1024",
+  "512×768",
+  "768×512",
+];
 
 const STATUS_FALLBACKS = {
   queued: "排队中",

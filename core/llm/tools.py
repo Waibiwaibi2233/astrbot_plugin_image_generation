@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import hashlib
 from typing import Any
 from urllib.parse import urlsplit
 from urllib.request import url2pathname
@@ -28,7 +30,19 @@ except ModuleNotFoundError as exc:
         raise
     from astrbot.core.tools.message_tools import SendMessageToUserTool
 
+from ..shared.constants import UNSPECIFIED_OPTION
+from ..shared.resolution import (
+    ORIENTATION_DEFAULT_ASPECT,
+    detect_explicit_canvas_request,
+    infer_size_sources,
+    normalize_requested_resolution,
+    novelai_dimensions_for_aspect_ratio,
+    orientation_for,
+    parse_pixel_resolution,
+)
 from ..config.templates import (
+    STYLE_INJECTIONS,
+    STYLE_INJECTION_KEYS,
     build_generation_prompt,
     extract_templates_from_prompt,
     find_named_entry,
@@ -39,9 +53,14 @@ from ..config.templates import (
 from ..generation.options import is_explicit_size, split_gif_prompt_option
 from ..generation.reference_collector import (
     ContextReferenceImageNotFoundError,
+    ReferenceImageFetchError,
     collect_tool_reference_images,
+    download_reference_images,
     extract_latest_user_context_images,
+    filter_template_images_for_adapter,
+    merge_reference_images_by_priority,
     normalize_string_items,
+    validate_outfit_reference_mode,
 )
 from ..shared.logging import (
     log_prefix,
@@ -49,7 +68,15 @@ from ..shared.logging import (
     safe_log_error_body,
     safe_log_text,
 )
-from ..shared.types import ImageCapability, ImageData
+from ..shared.nai_reference import normalize_outfit_strength
+from ..shared.nai_artist_pool import CATEGORY_IDS, MAX_ARTISTS, MAX_CATEGORIES
+from ..shared.nai_clean_context import (
+    add_reference_metadata,
+    build_nai_clean_context,
+    build_prompt_sources,
+    collect_locked_tags,
+)
+from ..shared.types import AdapterType, ImageCapability, ImageData
 from ..tasks.ids import new_task_id
 from ..tasks.models import GenerationTaskCreationError
 from .preset_text import (
@@ -86,6 +113,7 @@ async def _start_generation_task(
     prompt: str,
     aspect_ratio: str,
     resolution: str,
+    size_sources: dict[str, str] | None = None,
     reference_images: Any = None,
     context_images: Any = None,
     cached_context_images: list[ImageData] | None = None,
@@ -98,6 +126,11 @@ async def _start_generation_task(
     personas: list[str] | None = None,
     image_count: int = 1,
     model: str | None = None,
+    reference_mode: str = "auto",
+    outfit_reference_images: Any = None,
+    outfit_reference_strength: float = 1.0,
+    outfit_reference_from_context: bool = False,
+    nai_clean_context: dict[str, Any] | None = None,
 ) -> ToolExecResult:
     """Validate request, collect references, and schedule image generation."""
     try:
@@ -109,9 +142,42 @@ async def _start_generation_task(
             return f"❌ {exc.message}。请用 list_image_models 查询可用模型。"
         return f"❌ {exc.message}"
 
+    adapter_type = getattr(
+        getattr(generator, "adapter_config", None), "type", None
+    )
+    normalized_resolution, resolution_error = normalize_requested_resolution(
+        resolution, adapter_type
+    )
+    if resolution_error:
+        return f"❌ {resolution_error}"
+    if normalized_resolution is not None:
+        resolution = normalized_resolution
+
+    outfit_strength = 1.0
+    if adapter_type == AdapterType.NOVELAI:
+        outfit_strength, outfit_error = normalize_outfit_strength(
+            outfit_reference_strength
+        )
+        if outfit_error:
+            return f"❌ {outfit_error}"
+        outfit_strength = float(outfit_strength)
+    else:
+        # Outfit Reference is a NovelAI-only feature.
+        outfit_reference_images = None
+        outfit_reference_from_context = False
+
     capabilities = generator.adapter.get_capabilities()
     if use_context_images and not (capabilities & ImageCapability.IMAGE_TO_IMAGE):
         return "❌ 当前模型不支持图生图，无法按要求修改图片"
+    outfit_mode_error = validate_outfit_reference_mode(
+        reference_mode,
+        1 if (outfit_reference_images or outfit_reference_from_context) else 0,
+    )
+    if adapter_type == AdapterType.NOVELAI and outfit_mode_error:
+        return (
+            "❌ Outfit Reference 仅支持精准参考模式，不能与图生图同时使用；"
+            "请保持 reference_mode=auto（或 precise）。"
+        )
 
     image_count = plugin.normalize_image_count(image_count)
     is_usage_limit_admin = plugin.is_usage_limit_admin(event)
@@ -143,6 +209,9 @@ async def _start_generation_task(
 
     task_id = new_task_id()
     try:
+        template_images = filter_template_images_for_adapter(
+            template_images or [], personas=personas, generator=generator
+        )
         try:
             images_data = await collect_tool_reference_images(
                 plugin.image_processor,
@@ -158,16 +227,126 @@ async def _start_generation_task(
             )
         except ContextReferenceImageNotFoundError:
             raise
+        except ReferenceImageFetchError as exc:
+            logger.warning(
+                f"{log_prefix('LLMTool', task_id)} {safe_log_text(str(exc), 240)}"
+            )
+            return f"❌ 必要参考图获取失败，已停止生图: {exc}"
         except Exception as exc:
             logger.error(
                 f"{log_prefix('LLMTool', task_id)} 处理参考图失败: {safe_log_error_body(exc, 200)}",
                 exc_info=True,
             )
-            if use_context_images:
-                raise ContextReferenceImageNotFoundError from exc
-            images_data = []
+            return (
+                f"❌ 参考图处理失败，已停止生图: "
+                f"{safe_log_error_body(exc, 160)}"
+            )
+
+        outfit_reference_count = 0
+        outfit_requested = bool(outfit_reference_images or outfit_reference_from_context)
+        if outfit_requested and (
+            capabilities & ImageCapability.IMAGE_TO_IMAGE
+        ):
+            outfit_images: list[ImageData] = []
+            try:
+                workspace_dir = plugin.image_processor.workspace_dir_for_origin(
+                    event.unified_msg_origin
+                )
+                if outfit_reference_images:
+                    outfit_images.extend(
+                        await download_reference_images(
+                            plugin.image_processor,
+                            outfit_reference_images,
+                            reference_label="服装参考",
+                            task_id=task_id,
+                            log_context="LLMTool",
+                            workspace_dir=workspace_dir,
+                        )
+                    )
+                if outfit_reference_from_context:
+                    url_collector = getattr(
+                        plugin.image_processor,
+                        "collect_event_image_urls",
+                        None,
+                    )
+                    expected_urls = (
+                        list(dict.fromkeys(url_collector(event) or []))
+                        if callable(url_collector)
+                        else []
+                    )
+                    context_outfits = await plugin.image_processor.fetch_message_images_from_event(event)
+                    if expected_urls and len(context_outfits) < len(expected_urls):
+                        raise ReferenceImageFetchError(
+                            f"服装参考聊天图获取不完整：期望 {len(expected_urls)} 张，"
+                            f"实际 {len(context_outfits)} 张"
+                        )
+                    if (
+                        not context_outfits
+                        and not expected_urls
+                        and cached_context_images
+                    ):
+                        context_outfits = [
+                            image for image in cached_context_images if image
+                        ]
+                    if (
+                        not context_outfits
+                        and not expected_urls
+                        and context_images
+                    ):
+                        context_outfits = await download_reference_images(
+                            plugin.image_processor,
+                            context_images,
+                            reference_label="服装上下文",
+                            task_id=task_id,
+                            log_context="LLMTool",
+                            workspace_dir=workspace_dir,
+                        )
+                    if not context_outfits:
+                        return (
+                            "❌ 未找到可用于服装参考的聊天图片；"
+                            "请重新发送服装图或引用该图片后再试。"
+                        )
+                    outfit_images.extend(context_outfits)
+            except Exception as exc:  # noqa: BLE001
+                logger.error(
+                    f"{log_prefix('LLMTool', task_id)} 处理服装参考图失败: "
+                    f"{safe_log_error_body(exc, 200)}",
+                    exc_info=True,
+                )
+                return f"❌ 服装参考图处理失败: {safe_log_error_body(exc, 160)}"
+
+            images_data, outfit_reference_count = (
+                merge_reference_images_by_priority(
+                    images_data,
+                    outfit_images,
+                    task_id=task_id,
+                    log_context="LLMTool",
+                )
+            )
+            if not outfit_reference_count:
+                return "❌ 未获取到可用的服装参考图，请检查图片或重新发送后再试。"
+            logger.info(
+                f"{log_prefix('LLMTool', task_id)} 已收集服装参考图 {outfit_reference_count} 张"
+                f"（来源：{'聊天图片' if outfit_reference_from_context else 'URL'}），"
+                f"强度 {outfit_strength:g}"
+            )
 
         reference_image_count = len(images_data)
+        final_reference_mode = ""
+        if adapter_type == AdapterType.NOVELAI and images_data:
+            final_reference_mode = (
+                "nai_img2img"
+                if str(reference_mode or "auto").strip().lower() == "img2img"
+                else "nai_precise"
+            )
+        nai_clean_context = add_reference_metadata(
+            nai_clean_context,
+            generator=generator,
+            image_count=len(images_data),
+            reference_mode=final_reference_mode,
+            outfit_reference_count=outfit_reference_count,
+            outfit_reference_strength=outfit_strength,
+        )
 
         record = plugin.create_generation_task(
             task_id=task_id,
@@ -177,6 +356,7 @@ async def _start_generation_task(
             unified_msg_origin=event.unified_msg_origin,
             aspect_ratio=aspect_ratio,
             resolution=resolution,
+            size_sources=size_sources,
             image_count=image_count,
             is_usage_limit_admin=is_usage_limit_admin,
             preset=preset_or_persona,
@@ -186,7 +366,11 @@ async def _start_generation_task(
             source_event=event,
             gif_requested=gif_requested,
             model=model_key,
+            reference_mode=reference_mode,
             requested_model=model,
+            outfit_reference_count=outfit_reference_count,
+            outfit_reference_strength=outfit_strength,
+            nai_clean_context=nai_clean_context or None,
         )
     except GenerationTaskCreationError as exc:
         return f"❌ 生图任务提交失败: {exc.message} ({exc.code})"
@@ -214,6 +398,190 @@ async def _start_generation_task(
     )
 
 
+_GENERIC_PORTRAIT_PATTERN = re.compile(
+    r"^(?:请|帮我|给我)?(?:拍|画|来|出)?(?:一?[张个])?"
+    r"(?:照|照片|自拍|人像|肖像)"
+    r"(?:吧|呗)?[。！!？?，,\s]*$"
+)
+
+
+def resolve_persona_selection(
+    kwargs: dict[str, Any],
+    personas: dict[str, Any],
+    prompt_text: str,
+) -> tuple[list[str], str | None]:
+    """决定本次生图要不要套用已配置的人设。
+
+    主角由 subject 明确声明，只有 self 可使用配置中的机器人角色人设。
+    无已配置人设时不猜测身份；多个可选人设时要求明确选择。
+    other/none 不注入机器人身份参考或角色描述。
+
+    Args:
+        kwargs: 工具调用的原始参数，可能被写入标准化后的 persona。
+        personas: 已配置的人设字典。
+        prompt_text: 本次画面描述，仅用于识别「完全没提对象」的泛指人像请求。
+
+    Returns:
+        (要解析的人设名列表, 错误文案)。列表为空表示不套任何人设。
+    """
+    raw_subject = kwargs.get("subject")
+    subject = str(raw_subject or "").strip().lower()
+    names = normalize_name_items(kwargs.get("persona"))
+
+    if subject and subject not in {"self", "other", "none"}:
+        return [], "❌ subject 只能填 self、other 或 none，请按用户要求重新调用。"
+
+    if not subject:
+        if names:
+            subject = "self"
+        elif _GENERIC_PORTRAIT_PATTERN.match(str(prompt_text or "").strip()):
+            subject = "self"
+        else:
+            return [], (
+                "❌ 缺少 subject，请按用户原话重新调用："
+                "拍机器人本人、或没指定对象的拍照/自拍/人像选 self；"
+                "指定了别的角色选 other；纯风景或物品选 none。"
+            )
+
+    if subject in {"other", "none"}:
+        if names:
+            return [], (
+                f"❌ subject={subject} 时 persona 必须留空，"
+                "其他角色的名字和外貌请写进 prompt。"
+            )
+        return [], None
+
+    if not names:
+        available = [name for name, value in personas.items() if value is not None]
+        if len(available) == 1:
+            kwargs["persona"] = available[0]
+            names = available
+        elif len(available) > 1:
+            return [], (
+                "❌ 已配置多个人设，subject=self 时请明确传入 persona，"
+                "不要猜测要使用哪个身份。"
+            )
+        # A public installation may have no persona at all. Make a generic
+        # image from the supplied prompt, without injecting a made-up identity.
+    kwargs["subject"] = subject
+    return names, None
+
+
+def _orientation_of_nai_ratio(value: Any) -> str | None:
+    dims, error = novelai_dimensions_for_aspect_ratio(value)
+    if error or dims is None:
+        return None
+    return orientation_for(*dims)
+
+
+def _orientation_of_nai_resolution(value: Any) -> str | None:
+    dims = parse_pixel_resolution(value)
+    if dims is None:
+        return None
+    return orientation_for(*dims)
+
+
+def _select_tool_size_choices(
+    *,
+    user_intent: dict[str, Any],
+    raw_aspect_ratio: Any,
+    raw_resolution: Any,
+) -> dict[str, str | None]:
+    """Reconcile a user's explicit framing with LLM structured arguments.
+
+    Returns the LLM/user override values and their sources.  No template or
+    global default is accepted here as an explicit choice; those remain the
+    caller's baseline when the returned value is None.
+    """
+    llm_aspect = (
+        str(raw_aspect_ratio).strip()
+        if is_explicit_size(raw_aspect_ratio)
+        else None
+    )
+    llm_resolution = (
+        str(raw_resolution).strip()
+        if is_explicit_size(raw_resolution)
+        else None
+    )
+    user_aspect = user_intent.get("aspect_ratio")
+    user_orientation = user_intent.get("orientation")
+    user_resolution = user_intent.get("resolution")
+
+    chosen_aspect: str | None = None
+    aspect_source: str | None = None
+    chosen_resolution: str | None = None
+    resolution_source: str | None = None
+
+    if user_aspect:
+        chosen_aspect = str(user_aspect)
+        aspect_source = "user"
+        if user_resolution:
+            chosen_resolution = str(user_resolution)
+            resolution_source = "user"
+        elif llm_resolution is not None:
+            chosen_resolution = llm_resolution
+            resolution_source = "llm"
+        return {
+            "aspect_ratio": chosen_aspect,
+            "aspect_ratio_source": aspect_source,
+            "resolution": chosen_resolution,
+            "resolution_source": resolution_source,
+            "orientation_source": "user" if user_orientation else None,
+        }
+
+    if user_resolution:
+        chosen_resolution = str(user_resolution)
+        resolution_source = "user"
+
+    if user_orientation:
+        aspect_ok = (
+            llm_aspect is not None
+            and _orientation_of_nai_ratio(llm_aspect) == user_orientation
+        )
+        resolution_ok = (
+            llm_resolution is not None
+            and _orientation_of_nai_resolution(llm_resolution)
+            == user_orientation
+        )
+        if aspect_ok:
+            chosen_aspect = llm_aspect
+            aspect_source = "llm"
+        if resolution_ok and resolution_source != "user":
+            chosen_resolution = llm_resolution
+            resolution_source = "llm"
+        if chosen_aspect is None and chosen_resolution is None:
+            chosen_aspect = ORIENTATION_DEFAULT_ASPECT[user_orientation]
+            aspect_source = "user"
+        return {
+            "aspect_ratio": chosen_aspect,
+            "aspect_ratio_source": aspect_source,
+            "resolution": chosen_resolution,
+            "resolution_source": resolution_source,
+            "orientation_source": "user",
+        }
+
+    if chosen_resolution is None:
+        if llm_aspect is not None:
+            chosen_aspect = llm_aspect
+            aspect_source = "llm"
+        if llm_resolution is not None:
+            chosen_resolution = llm_resolution
+            resolution_source = "llm"
+    elif llm_aspect is not None:
+        # User explicitly chose a pixel size; LLM's ratio stays a lower-priority
+        # candidate and the shared resolver will honor the user pixel size.
+        chosen_aspect = llm_aspect
+        aspect_source = "llm"
+
+    return {
+        "aspect_ratio": chosen_aspect,
+        "aspect_ratio_source": aspect_source,
+        "resolution": chosen_resolution,
+        "resolution_source": resolution_source,
+        "orientation_source": None,
+    }
+
+
 @pydantic_dataclass
 class ImageGenerationTool(FunctionTool[AstrAgentContext]):
     """Unified image generation tool callable by the LLM."""
@@ -221,9 +589,16 @@ class ImageGenerationTool(FunctionTool[AstrAgentContext]):
     name: str = "generate_image"
     description: str = (
         "使用生图模型生成或修改图片；支持普通生图、多预设、自拍、人像、头像和多个人设照片。"
-        "当用户要求自拍/头像/人像/某个人设或角色出镜时，应优先填写 persona。"
+        "每次调用必须先填 subject 声明画面主角：画机器人本人、或用户只说“拍张照/来张自拍/画个人像”"
+        "没指定对象时填 self；用户要别的角色或别的人时填 other，并把该角色的外貌、名字写进 prompt，"
+        "此时 persona 必须留空；只画风景、物品、场景时填 none。"
+        "persona 只在 subject=self 时按需填写，只配置一个人设时留空可自动套用；多个人设时请选择，未配置时仅按 prompt 生图。"
         "修改用户当前消息、引用消息或此前聊天中的图片时，必须将 use_context_images 设为 true，"
         "不要只在 prompt 中描述‘参考图’。"
+        "当用户发来服装/穿搭图并说要让人物穿这套/这件/同款衣服时，必须使用服装参考功能："
+        "若图在聊天中（当前消息或引用消息）设置 outfit_reference_from_context=true，"
+        "若图是 URL 则填 outfit_reference_images；不要把服装图当普通参考图，"
+        "不要让用户去 WebUI 手动配置。服装参考仅适用于 NovelAI 精准参考。"
     )
     parameters: dict = Field(
         default_factory=lambda: {
@@ -239,22 +614,46 @@ class ImageGenerationTool(FunctionTool[AstrAgentContext]):
                 },
                 "preset": {
                     "type": "string",
-                    "description": "可选。一个或多个已配置的预设名称，多个名称用空格分隔；预设可能自带宽高比和分辨率，无需重复指定。",
+                    "description": "拍摄方式明确时须在本字段填写对应的预设名称：若已有对应预设则填写，例如「他拍」「自拍」「对镜自拍」；未配置这些预设时直接用 prompt 描述拍法。未指定拍法的普通插画可省略本字段。一个或多个已配置的预设名称，多个名称用空格分隔。预设自带的宽高比/分辨率是低优先级默认；如果本次构图需要主动选择画幅，仍应在 aspect_ratio 明确写出，以覆盖预设默认。",
                 },
                 "persona": {
                     "type": "string",
-                    "description": "可选。一个或多个已配置的人设名称，多个名称用空格分隔。用户要求自拍、头像、人像、人设照片或某角色出镜时优先填写。",
+                    "description": (
+                        "可选，已配置的人设名，多个用空格分隔。"
+                        "subject=self 时只配置一个人设可留空自动套用；多个人设须明确选择；无已配置人设不注入。"
+                        "subject=other 或 none 时必须留空，其他角色的名字和外貌写进 prompt。"
+                    ),
                 },
                 "aspect_ratio": {
                     "type": "string",
-                    "description": "图片宽高比。如果不确定，请使用'不指定'。",
+                    "description": (
+                        "本次成图的宽高比。必须把最终选定的画幅写在 aspect_ratio 或 resolution 中，"
+                        "不能只写在自然语言 prompt 里。用户明确提出横图、竖图、方图、宽高比或像素尺寸时，"
+                        "必须优先遵守。用户未明确提出时，你应根据人物数量与空间关系、姿势动作与取景范围、"
+                        "场景布局与环境规模、主体与背景的视觉平衡、叙事、景别和构图美感，主动设计并选择一个比例："
+                        "不要默认竖图，不要每次让用户补充画幅，也不要机械地根据单个姿势或关键词决定。"
+                        "可参考但不必强制绑定：单人半身/肖像可优先考虑 3:4；直立全身可考虑 2:3；"
+                        "双人并肩或横向展开的场景可考虑 4:3、3:2；宽景或横向动作可考虑 16:9；"
+                        "手机壁纸可考虑 9:16；方形头像可考虑 1:1。可依据实际构图自主调整。"
+                        "不要把「横躺」「侧卧」「全身」等姿势描述当作画幅依据。"
+                        "resolution 与 aspect_ratio 不应同时填写相互冲突的值。"
+                        "「不指定」和省略只用于确实想沿用预设/默认设置的少数情况，不能成为逃避自主构图决策的常用选项。"
+                    ),
                     "enum": ASPECT_RATIO_OPTIONS,
                     "default": "不指定",
                 },
                 "resolution": {
                     "type": "string",
-                    "description": "图片质量/分辨率。如果不确定，请使用'不指定'。",
-                    "enum": RESOLUTION_OPTIONS,
+                    "description": (
+                        "输出像素尺寸/分辨率。对 NovelAI，通常应通过 aspect_ratio 表达画幅，本字段留空或填'不指定'，"
+                        "由系统把比例映射到合法尺寸；只有用户明确指定像素尺寸（或确有必要指定特殊尺寸）时才填写，"
+                        "例如 832×1216（竖图）、1216×832（横图）、1024×1024（方图）、"
+                        "512×768、768×512、1344×768（宽屏近似16:9）、768×1344（竖屏近似9:16），"
+                        "或自定义 '宽×高'（64–1600、64 的倍数、总像素≤1048576）。"
+                        "resolution 与 aspect_ratio 不应同时填写相互冲突的值；若同时填写，二者必须合理近似。"
+                        "通用档位 1K/1.5K/2K/4K 对 NovelAI 不当作像素尺寸；其他模型沿用各自的分辨率规则。"
+                        "'不指定'仅用于确实想沿用预设/全局默认的情况。"
+                    ),
                     "default": "不指定",
                 },
                 "image_count": {
@@ -268,17 +667,100 @@ class ImageGenerationTool(FunctionTool[AstrAgentContext]):
                     "description": "可选。使用头像作为参考图时填写：'self' 表示自己，'sender' 表示发送者，也可填写用户 ID。",
                     "items": {"type": "string"},
                 },
+                "artist_categories": {
+                    "type": "array",
+                    "description": (
+                        "仅 NovelAI。按实际视觉需要自主选择最适配的 1～3 个候选美术类别，"
+                        "可以跨类别搭配，插件会随机抽取候选画师。"
+                        "A动画赛璐璐、B清新日系日常、C清透唯美细线、D柔和渐变与光泽、"
+                        "E高精度商业游戏CG、F动漫厚涂与绘画感、G水彩淡彩与传统媒介、"
+                        "H电影感与强光影、I幻想与华丽设计、J现代图形化与强配色、"
+                        "K漫画与清线同人、L动漫半写实／2.5D、M风格化3D／三渲二、"
+                        "N精致角色立绘、O环境概念艺术。"
+                        "不要依据类别规模决定画风。省略时插件提供跨类别候选。"
+                        "用户明确指定的画师用 artist:原名 写入 prompt。"
+                    ),
+                    "items": {"type": "string", "enum": list(CATEGORY_IDS)},
+                    "maxItems": MAX_CATEGORIES,
+                },
+                "artist_count": {
+                    "type": "integer",
+                    "description": f"仅 NovelAI。可选画师数量提示，0～{MAX_ARTISTS}；0 表示不新增，省略则由清洗器自主决定。包括指定画师在内总数不得超过 {MAX_ARTISTS} 位，不设常规数量、不要求凑数。",
+                    "minimum": 0,
+                    "maximum": MAX_ARTISTS,
+                },
                 "reference_images": {
                     "type": "array",
-                    "description": "可选。参考图列表，支持 http(s) 网络图片 URL。",
+                    "description": "可选。普通参考图（人物/姿势/构图/画风）列表，支持 http(s) 网络图片 URL。仅 NovelAI 的默认 Character 精准参考只保留角色身份与外貌，不锁定画风与原始服装；其他模型仍按普通参考图用于人物、姿势、构图和画风参考。若图片是服装/穿搭参考、目的是让人物穿这套/同款衣服，不要放这里，改用 outfit_reference_images 或 outfit_reference_from_context。",
                     "items": {"type": "string"},
+                },
+                "outfit_reference_images": {
+                    "type": "array",
+                    "description": (
+                        "可选，仅 NovelAI：服装参考图（Outfit Reference）列表，"
+                        "支持 http(s) 图片 URL。只参考图里的服装，不作为角色参考；"
+                        "可与默认人设参考图并存，默认精准参考会按 costume 发送。"
+                        "若服装图在聊天消息中，不要填这个字段，改用 "
+                        "outfit_reference_from_context=true。"
+                    ),
+                    "items": {"type": "string"},
+                },
+                "outfit_reference_from_context": {
+                    "type": "boolean",
+                    "description": (
+                        "仅 NovelAI：当用户在当前消息或引用消息里发来服装/穿搭图片，"
+                        "并说让人物“穿这套/穿这件/同款衣服/参考这套服装”时设为 true；"
+                        "插件会自动取当前消息（或最近的聊天图片）作为 Outfit Reference，"
+                        "只参考服装，强度用 outfit_reference_strength（1.0–1.5，默认 1.0）。"
+                        "不要为了取这张服装图而设置 use_context_images=true；"
+                        "如果该图还要作为人物/姿势/画风参考，才另外设置 use_context_images。"
+                        "纯文生图或服装图是 URL 时不用这个参数。"
+                    ),
+                },
+                "outfit_reference_strength": {
+                    "type": "number",
+                    "description": (
+                        "仅 NovelAI 服装参考强度，范围 1.0–1.5，默认 1.0。"
+                        "用户指定强度时按指定值传，用户未指定时用 1.0。"
+                    ),
+                    "minimum": 1.0,
+                    "maximum": 1.5,
+                    "default": 1.0,
                 },
                 "use_context_images": {
                     "type": "boolean",
-                    "description": "是否使用聊天中的图片作为改图参考。修改当前消息、引用消息、上一张图或近期聊天图片时必须设为 true，插件会自动取图；纯文生图设为 false。",
+                    "description": "是否使用聊天中的图片作为普通参考图（改图，参考人物、姿势、构图或画风）。修改当前消息、引用消息、上一张图或近期聊天图片时必须设为 true，插件会自动取图；纯文生图设为 false。仅 NovelAI 的默认 Character 精准参考只保留角色身份与外貌，不锁定画风与原始服装；其他模型仍允许按普通参考图参考姿势、构图和画风。如果聊天图片只是服装/穿搭参考（让角色穿这套/同款衣服），应改用 outfit_reference_from_context=true，而不是本参数。",
+                },
+                "reference_mode": {
+                    "type": "string",
+                    "enum": ["auto", "precise", "img2img"],
+                    "description": (
+                        "仅 NovelAI：参考模式。默认 auto——只要有参考图就走精准参考"
+                        "（Character，仅参考角色身份与外貌，不锁定画风与原始服装），"
+                        "不是图生图。只有用户明确说"
+                        "「用图生图」「img2img」「改图/重绘」时才填 img2img；"
+                        "用户明确要求精准参考/角色参考时填 precise。"
+                        "use_context_images 只负责取聊天图片，不代表模式选择。"
+                    ),
+                },
+                "subject": {
+                    "type": "string",
+                    "enum": ["self", "other", "none"],
+                    "description": (
+                        "必填。本次画面主角是谁，决定要不要套用机器人自己的人设："
+                        "self = 机器人本人（含没指定对象的「拍张照」「来张自拍」「画个人像」）；"
+                        "other = 指定了别的角色或别的人（哪怕只给了外貌描述、或要求画参考图里的人）；"
+                        "none = 只画风景、物品、场景，明确不要人物。"
+                        "只在用户确实指机器人本人或完全没指对象时选 self，不要因为画面里有女孩就选 self。"
+                    ),
+                },
+                "style": {
+                    "type": "string",
+                    "description": "普通新图选择一个库内画风。用户点名库内画风时填对应档；未点名时按画面重点自行判断，需要照片级实拍质感时可填「写实照片」。「半写实」填「半写实插画」。库外画风如水彩时省略本字段，由 prompt 描述；Q 版表情包与保留底图画风的编辑沿用原流程。插件按所选档位追加对应画面描述，prompt 无需复述画风库。NovelAI 的 ACG 系统提示词会把人像实拍要求转成动漫表现，半写实/2.5D 可保留动漫画风。",
+                    "enum": ["柔和 2.5D", "水光质感", "手绘厚涂", "半写实插画", "写实照片"],
                 },
             },
-            "required": [],
+            "required": ["subject"],
         }
     )
 
@@ -296,8 +778,66 @@ class ImageGenerationTool(FunctionTool[AstrAgentContext]):
         prompt = prompt.strip()
         raw_aspect_ratio = kwargs.get("aspect_ratio")
         raw_resolution = kwargs.get("resolution")
-        aspect_ratio = raw_aspect_ratio or plugin.config_manager.default_aspect_ratio
-        resolution = raw_resolution or plugin.config_manager.default_resolution
+
+        probe_event = extract_event(context)
+        _umo = getattr(probe_event, "unified_msg_origin", None)
+        _requested_model = str(kwargs.get("model") or "").strip() or None
+        _model_setting = ""
+        _resolved_adapter_type = None
+        try:
+            try:
+                _model_setting, _resolved_cfg = plugin.resolve_session_model(
+                    _umo, explicit_model=_requested_model
+                )
+            except TypeError:
+                # Compatibility with small test doubles / older wrappers that
+                # only accept the session argument.
+                _model_setting, _resolved_cfg = plugin.resolve_session_model(_umo)
+            _model_setting = str(_model_setting or "")
+            _resolved_adapter_type = getattr(_resolved_cfg, "type", None)
+        except Exception:
+            _model_setting = ""
+        _model_setting_lower = _model_setting.lower()
+        _is_novelai = _resolved_adapter_type == AdapterType.NOVELAI or (
+            _resolved_adapter_type is None
+            and (
+                _model_setting_lower.startswith("novelai/")
+                or "nai-diffusion" in _model_setting_lower
+            )
+        )
+
+        def _ornamental_default(value: Any, fallback: str) -> str:
+            """Old non-NAI behavior: omitted/不指定 falls back to the default."""
+            text = str(value or "").strip()
+            if not text or text == UNSPECIFIED_OPTION:
+                return str(fallback)
+            return text
+
+        raw_user_message = getattr(probe_event, "message_str", "") or ""
+        if not isinstance(raw_user_message, str):
+            raw_user_message = str(raw_user_message)
+        if _is_novelai:
+            user_canvas_intent, user_canvas_error = detect_explicit_canvas_request(
+                raw_user_message
+            )
+            if user_canvas_error:
+                return f"❌ {user_canvas_error}"
+            # Start from global defaults; presets may override them below.
+            # The LLM/user structured choices are applied only after template
+            # matching so that their source and priority are preserved.
+            aspect_ratio = str(plugin.config_manager.default_aspect_ratio)
+            resolution = str(plugin.config_manager.default_resolution)
+        else:
+            # Preserve the pre-existing GPT/non-NAI handling exactly: raw
+            # explicit values seed the templates/default path and are re-applied
+            # after template matching below.
+            user_canvas_intent = {"aspect_ratio": None, "orientation": None, "resolution": None}
+            aspect_ratio = _ornamental_default(
+                raw_aspect_ratio, plugin.config_manager.default_aspect_ratio
+            )
+            resolution = _ornamental_default(
+                raw_resolution, plugin.config_manager.default_resolution
+            )
 
         (
             preset_prompts,
@@ -315,9 +855,17 @@ class ImageGenerationTool(FunctionTool[AstrAgentContext]):
         )
         if error:
             return f"❌ {error}"
+        # 先按 subject 判定本次要不要套用机器人自己的人设：
+        # 不把机器人自身的人设注入别的角色图。
+        persona_names, subject_error = resolve_persona_selection(
+            kwargs, plugin.config_manager.personas, prompt
+        )
+        if subject_error:
+            return subject_error
+
         persona_prompts, _, _, matched_personas, persona_images, error = (
             resolve_named_templates(
-                normalize_name_items(kwargs.get("persona")),
+                persona_names,
                 plugin.config_manager.personas,
                 kind="persona",
                 aspect_ratio=str(aspect_ratio),
@@ -328,6 +876,11 @@ class ImageGenerationTool(FunctionTool[AstrAgentContext]):
             return f"❌ {error}"
         template_images = [*preset_images, *persona_images]
         if plugin.config_manager.match_templates_in_prompt_body:
+            # subject=other/none 时绝不能扫正文人设：prompt_body_personas() 返回
+            # 全部人设，正文中命中人设名称时可能把其身份描述和参考图
+            # 注入到别人的角色图里——这正是 resolve_persona_selection 要防的。
+            # 预设照常扫描（他拍/自拍等拍摄方式与主角是谁无关）。
+            _allow_body_persona = str(kwargs.get("subject") or "").strip().lower() == "self"
             (
                 prompt,
                 aspect_ratio,
@@ -340,7 +893,11 @@ class ImageGenerationTool(FunctionTool[AstrAgentContext]):
             ) = extract_templates_from_prompt(
                 prompt,
                 plugin.config_manager.prompt_body_presets(),
-                plugin.config_manager.prompt_body_personas(),
+                (
+                    plugin.config_manager.prompt_body_personas()
+                    if _allow_body_persona
+                    else {}
+                ),
                 aspect_ratio=str(aspect_ratio),
                 resolution=str(resolution),
                 skip_names=[*matched_presets, *matched_personas],
@@ -350,17 +907,79 @@ class ImageGenerationTool(FunctionTool[AstrAgentContext]):
             matched_presets.extend(extra_presets)
             matched_personas.extend(extra_personas)
             template_images.extend(extra_template_images)
-        if is_explicit_size(raw_aspect_ratio):
-            aspect_ratio = raw_aspect_ratio
-        if is_explicit_size(raw_resolution):
-            resolution = raw_resolution
+        if _is_novelai:
+            size_choice = _select_tool_size_choices(
+                user_intent=user_canvas_intent,
+                raw_aspect_ratio=raw_aspect_ratio,
+                raw_resolution=raw_resolution,
+            )
+            if size_choice["aspect_ratio"] is not None:
+                aspect_ratio = str(size_choice["aspect_ratio"])
+            if size_choice["resolution"] is not None:
+                resolution = str(size_choice["resolution"])
+            size_sources = infer_size_sources(
+                aspect_ratio=aspect_ratio,
+                resolution=resolution,
+                default_aspect_ratio=plugin.config_manager.default_aspect_ratio,
+                default_resolution=plugin.config_manager.default_resolution,
+                matched_presets=matched_presets,
+                presets=plugin.config_manager.presets,
+                explicit_aspect_ratio=size_choice["aspect_ratio"],
+                explicit_resolution=size_choice["resolution"],
+                explicit_source="user",
+                explicit_aspect_source=size_choice["aspect_ratio_source"],
+                explicit_resolution_source=size_choice["resolution_source"],
+            )
+            if size_choice.get("orientation_source"):
+                size_sources["orientation"] = str(size_choice["orientation_source"])
+        else:
+            # Non-NAI old behavior: raw explicit parameters are re-applied
+            # after template matching. No NAI framing inference/fallback runs.
+            if is_explicit_size(raw_aspect_ratio):
+                aspect_ratio = raw_aspect_ratio
+            if is_explicit_size(raw_resolution):
+                resolution = raw_resolution
+            size_sources = {}
+        raw_prompt = prompt
+        style_key = kwargs.get("style")
+        if isinstance(style_key, str):
+            style_key = style_key.strip() or None
+        if style_key is not None and style_key not in STYLE_INJECTION_KEYS:
+            return f"❌ 未知画风档位：{style_key}"
         prompt = build_generation_prompt(
             preset_prompts=preset_prompts,
             persona_prompts=persona_prompts,
             extra_prompt=prompt,
+            style=style_key,
         )
         if not prompt:
             return "❌ 请提供图片生成的提示词、预设或人设"
+
+        if any(k in prompt for k in ("3D", "写实照片", "厚涂", "水彩")) and "不要3D" not in prompt and "不要写实" not in prompt:
+            prompt = prompt.replace("3D render, ", "", 1)
+            prompt = prompt.replace("默认清晰描边、柔和赛璐璐平涂、清透配色；", "", 1)
+            prompt += "  画风：按本次请求的指定画法执行，不要套用默认二次元平涂。"
+
+        pose_text = raw_prompt
+        is_side = any(k in pose_text for k in ("侧躺", "侧卧", "侧身躺", "侧着躺"))
+        is_prone = "趴" in pose_text or "俯卧" in pose_text
+        is_general_lying = (
+            any(k in pose_text for k in ("卧姿", "卧倒", "躺下", "躺着", "横躺", "卧在"))
+            or ("躺" in pose_text and "躺赢" not in pose_text and "躺平" not in pose_text)
+        )
+        if not is_prone and (is_side or is_general_lying):
+            prompt += "  【躺姿约束】承重部位自然贴合实际支撑面。"
+            if is_side:
+                prompt += "远侧肢体按当前机位自然遮挡。"
+            prompt += "【手部兜底】不补画被遮挡的手。【腿部兜底】不新增腿。"
+
+        # 旧模型画幅不可控，用软提示给方向；2.6 由尺寸参数控制，不重复。
+        # _is_novelai 已按本次实际生效的适配器（显式模型 > 会话覆盖 > 全局默认）判定。
+        if not _is_novelai and "2.6" not in _model_setting:
+            if any(k in prompt for k in ("横躺", "趴", "侧卧", "侧躺")):
+                prompt += "  构图：横向展开。"
+            elif "全身" in prompt:
+                prompt += "  构图：纵向取景；头顶、脚底留边。"
 
         preset_or_persona, preset_label = format_template_summary(
             matched_presets,
@@ -411,6 +1030,51 @@ class ImageGenerationTool(FunctionTool[AstrAgentContext]):
                     logger.debug(
                         f"{LOG} 已从会话缓存取得 {len(cached_context_images)} 张参考图"
                     )
+        raw_outfit_from_context = kwargs.get("outfit_reference_from_context")
+        if isinstance(raw_outfit_from_context, str):
+            outfit_reference_from_context = raw_outfit_from_context.strip().lower() in {
+                "1",
+                "true",
+                "yes",
+                "on",
+            }
+        else:
+            outfit_reference_from_context = bool(raw_outfit_from_context)
+        if outfit_reference_from_context and not use_context_images:
+            # Collect cached/recent chat images without treating them as normal
+            # references. Current-message images are fetched inside
+            # _start_generation_task via fetch_message_images_from_event.
+            history_messages = list(getattr(context, "messages", None) or [])
+            if (
+                history_messages
+                and getattr(history_messages[-1], "role", None) == "user"
+            ):
+                history_messages = history_messages[:-1]
+            context_references = extract_latest_user_context_images(history_messages)
+            cache_getter = getattr(plugin, "get_recent_context_images", None)
+            if callable(cache_getter):
+                cached_context_images = cache_getter(event) or []
+
+        prompt_sources = build_prompt_sources(
+            persona_prompts=persona_prompts,
+            persona_names=matched_personas,
+            preset_prompts=preset_prompts,
+            preset_names=matched_presets,
+            extra_prompt=raw_prompt,
+            style_preset=style_key,
+            style_body=STYLE_INJECTIONS.get(style_key or ""),
+        )
+        nai_clean_context = build_nai_clean_context(
+            style_preset=style_key,
+            locked_tags=collect_locked_tags(
+                persona_names=matched_personas,
+                personas=plugin.config_manager.personas,
+                fragments=[*persona_prompts, *preset_prompts, raw_prompt or ""],
+            ),
+            sources=prompt_sources,
+            artist_categories=kwargs.get("artist_categories") if _is_novelai else None,
+            artist_count=kwargs.get("artist_count") if _is_novelai else None,
+        )
 
         return await _start_generation_task(
             plugin,
@@ -419,6 +1083,7 @@ class ImageGenerationTool(FunctionTool[AstrAgentContext]):
             gif_requested=gif_requested,
             aspect_ratio=str(aspect_ratio),
             resolution=str(resolution),
+            size_sources=size_sources,
             reference_images=reference_images,
             context_images=context_references,
             cached_context_images=cached_context_images,
@@ -432,6 +1097,11 @@ class ImageGenerationTool(FunctionTool[AstrAgentContext]):
             image_count=kwargs.get("image_count")
             or plugin.config_manager.default_image_count,
             model=kwargs.get("model"),
+            reference_mode=str(kwargs.get("reference_mode") or "auto"),
+            outfit_reference_images=kwargs.get("outfit_reference_images"),
+            outfit_reference_strength=kwargs.get("outfit_reference_strength", 1.0),
+            outfit_reference_from_context=outfit_reference_from_context,
+            nai_clean_context=nai_clean_context or None,
         )
 
 
@@ -600,7 +1270,10 @@ class PresetEditTool(FunctionTool[AstrAgentContext]):
                 },
                 "resolution": {
                     "type": "string",
-                    "description": f"可选。预设分辨率，可选值：{'、'.join(RESOLUTION_OPTIONS)}。",
+                    "description": (
+                        f"可选。预设分辨率，可选值：{'、'.join(RESOLUTION_OPTIONS)}；"
+                        "也可传 '宽×高' 自定义（64–1600、64 的倍数、总像素≤1048576）。"
+                    ),
                 },
                 "reference_image": {
                     "type": "string",
@@ -813,6 +1486,41 @@ def delivery_reference_key(reference: str) -> str:
     return os.path.normcase(os.path.realpath(reference))
 
 
+VOICE_MOODS = ("轻声", "温柔", "犯困", "开心", "撒娇", "得意", "害羞", "委屈", "生气")
+VOICE_SPEEDS = ("很慢", "慢", "稍慢", "快", "稍快", "正常")
+_VOICE_BODY = (
+    r"语音(?:\s*[:：·・]\s*(?:%s)(?:\s*[·・]\s*(?:%s))?\s*)?"
+    % ("|".join(VOICE_MOODS), "|".join(VOICE_SPEEDS))
+)
+VOICE_MARKER_RE = re.compile(
+    r"(?:〔\s*%s\s*〕|【\s*%s\s*】|\[\s*%s\s*\]|「\s*%s\s*」|[(（]\s*%s\s*[)）])"
+    % (_VOICE_BODY, _VOICE_BODY, _VOICE_BODY, _VOICE_BODY, _VOICE_BODY)
+)
+
+
+def _sanitize_delivery_messages(messages: list) -> tuple[list, bool]:
+    """剥掉纯文本里的语音标记，返回 (剩余消息, 是否丢弃过纯标记消息)。
+
+    只在成对、单行、语气白名单成立时剥除；认不出的原样保留，避免误吞正文。
+    """
+    remaining: list = []
+    dropped = False
+    for item in messages:
+        if isinstance(item, dict) and str(item.get("type", "")).lower() == "plain":
+            raw = str(item.get("text") or "")
+            stripped = VOICE_MARKER_RE.sub("", raw)
+            if stripped == raw:
+                remaining.append(item)
+                continue
+            cleaned = re.sub(r"[ \t]{2,}", " ", stripped).strip()
+            if not cleaned:
+                dropped = True
+                continue
+            item = {**item, "text": cleaned}
+        remaining.append(item)
+    return remaining, dropped
+
+
 @pydantic_dataclass
 class DeliverySendMessageToUserTool(SendMessageToUserTool):
     """Proactive-delivery variant of `send_message_to_user`.
@@ -849,6 +1557,9 @@ class DeliverySendMessageToUserTool(SendMessageToUserTool):
         messages = kwargs.get("messages")
         if not isinstance(messages, list) or not messages:
             return "error: messages parameter is empty or invalid."
+        messages, dropped_marker_only = _sanitize_delivery_messages(messages)
+        if not messages:
+            return "error: message contained only voice markers; nothing was sent."
         signature = json.dumps(messages, sort_keys=True, default=str)
         if signature in self.sent_signatures:
             return "This content was already sent. Do not send it again."
@@ -920,6 +1631,9 @@ def adjust_tool_parameters(
         for key in (
             "avatar_references",
             "reference_images",
+            "outfit_reference_images",
+            "outfit_reference_strength",
+            "outfit_reference_from_context",
             "use_context_images",
         ):
             props.pop(key, None)

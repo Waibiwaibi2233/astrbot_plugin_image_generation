@@ -103,9 +103,22 @@ class GenerationTaskRecord:
     requested_count: int
     aspect_ratio: str
     resolution: str
+    target_canvas: dict[str, Any] = field(default_factory=dict)
+    size_sources: dict[str, str] = field(default_factory=dict)
     conversation_id: str = ""
     model: str = ""
     prompt: str = ""
+    cleaned_prompt: str = ""
+    cleaned_negative_prompt: str = ""
+    requested_reference_mode: str = "auto"
+    effective_reference_mode: str = ""
+    outfit_reference_count: int = 0
+    outfit_reference_strength: float = 1.0
+    reference_fingerprints: list[str] = field(default_factory=list)
+    reference_state_version: int = 0
+    nai_clean_status: str = ""
+    nai_cleaner_meta: dict[str, Any] = field(default_factory=dict)
+    nai_generation_attempted: bool = False
     preset: str | None = None
     preset_label: str = "预设"
     status: GenerationTaskStatus = GenerationTaskStatus.QUEUED
@@ -139,6 +152,7 @@ class GenerationTaskRecord:
     gif_requested: bool = False
     reference_image_paths: list[str] = field(default_factory=list)
     wakeup_meta: dict[str, Any] = field(default_factory=dict)
+    nai_clean_context: dict[str, Any] = field(default_factory=dict)
     task: asyncio.Task | None = field(default=None, repr=False, compare=False)
 
     @property

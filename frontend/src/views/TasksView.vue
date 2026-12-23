@@ -207,6 +207,29 @@
             </div>
           </div>
 
+            <div v-if="cleanedPromptText" class="prompt-block">
+              <div class="prompt-label">{{ t("detail.cleanedPrompt", "清洗后提示词") }}</div>
+              <div class="prompt-text">{{ cleanedExpanded ? cleanedPromptText : cleanedPromptPreview }}</div>
+              <v-btn
+                v-if="hasMoreCleaned"
+                variant="text"
+                size="x-small"
+                color="primary"
+                class="px-0 mt-1"
+                @click="cleanedExpanded = !cleanedExpanded"
+              >
+                {{
+                  cleanedExpanded
+                    ? t("detail.collapsePrompt", "收起提示词")
+                    : t("detail.expandPrompt", "展开完整提示词")
+                }}
+              </v-btn>
+            </div>
+            <div v-else class="prompt-block">
+              <div class="prompt-label">{{ t("detail.cleanedPrompt", "清洗后提示词") }}</div>
+              <div class="detail-note">{{ t("detail.cleanedPromptEmpty", "未清洗或已回退原文") }}</div>
+            </div>
+
           <v-progress-linear
             v-if="detail.active"
             :model-value="detail.progress_percent || 0"
@@ -467,6 +490,7 @@ const availableSources = ref([]);
 const selectedId = ref("");
 const detail = ref(null);
 const promptExpanded = ref(false);
+const cleanedExpanded = ref(false);
 const errorExpanded = ref(false);
 const itemExpanded = reactive({});
 const lightbox = reactive({
@@ -539,6 +563,20 @@ const promptSummaryOnly = computed(
   () =>
     !String(detail.value?.prompt || "").trim() &&
     !!String(detail.value?.prompt_summary || "").trim(),
+);
+
+// 清洗器开启时，实际送去生图的是清洗后的英文提示词；详情里单独展示，
+// 便于对比清洗前后差异、排查清洗器是否改坏了约束。
+const cleanedPromptText = computed(() =>
+  String(detail.value?.cleaned_prompt || "").trim(),
+);
+const cleanedPromptPreview = computed(() =>
+  cleanedPromptText.value.length > PROMPT_PREVIEW_CHARS
+    ? `${cleanedPromptText.value.slice(0, PROMPT_PREVIEW_CHARS)}…`
+    : cleanedPromptText.value,
+);
+const hasMoreCleaned = computed(
+  () => cleanedPromptText.value.length > PROMPT_PREVIEW_CHARS,
 );
 
 const previewSrc = (taskId, index) =>
@@ -623,6 +661,7 @@ async function selectTask(taskId, { silent = false } = {}) {
   }
   if (taskId !== selectedId.value) {
     promptExpanded.value = false;
+    cleanedExpanded.value = false;
     errorExpanded.value = false;
     for (const key of Object.keys(itemExpanded)) {
       delete itemExpanded[key];

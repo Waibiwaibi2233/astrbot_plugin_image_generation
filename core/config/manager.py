@@ -51,6 +51,7 @@ from ..shared.constants import (
     RESULT_INFO_TASK_ID,
     RESULT_INFO_USAGE,
 )
+from ..shared.model_family import model_family_for
 from ..shared.logging import log_prefix, safe_log_text
 from ..shared.types import AdapterConfig
 from .models import (
@@ -805,7 +806,14 @@ class ConfigManager(ConfigProviderParserMixin, ConfigTemplateStoreMixin):
                     seen.add(normalized)
                     candidates.append((normalized, "fallback", cfg))
 
-        return candidates
+        # Default policy: never fall back across model families.  The executor
+        # repeats this check and additionally blocks paid NAI auto-fallback.
+        primary_family = model_family_for(primary)
+        return [
+            candidate
+            for candidate in candidates
+            if model_family_for(candidate[0], candidate[2]) == primary_family
+        ]
 
     @property
     def model_routing_settings(self) -> ModelRoutingSettings:
