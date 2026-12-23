@@ -10,6 +10,10 @@ from ..shared.constants import (
     SUPPORTED_RESOLUTIONS,
     UNSPECIFIED_OPTION,
 )
+from ..shared.resolution import (
+    canonical_pixel_resolution,
+    is_pixel_resolution_syntax,
+)
 
 
 class GenerationOptions(NamedTuple):
@@ -25,11 +29,12 @@ _AFTER_KEY_PARTICLES = set("为是")
 # Prefer complete numeric expressions (including internal whitespace), but also
 # capture invalid explicit values so they cannot silently fall back to defaults.
 _VALUE = (
-    r"(?:\d+\s*[:：]\s*\d+|\d+(?:\.\d+)?\s*[kK])"
+    r"(?:\d+\s*[:：]\s*\d+|\d+\s*[×xX*]\s*\d+|\d+(?:\.\d+)?\s*[kK])"
     r"(?![A-Za-z0-9_.:：])|[^\s，,。；;！？!?、=：:]+"
 )
 _REVERSE = re.compile(
     rf"(?:使用\s*)?(?P<value>\d+\s*[:：]\s*\d+|"
+    rf"\d+\s*[×xX*]\s*\d+|"
     rf"\d+(?:\.\d+)?\s*[kK]|[A-Za-z0-9_.:+-]+|不指定)\s*(?P<key>{_KEY})"
 )
 _FORWARD = re.compile(
@@ -41,7 +46,7 @@ _GIF_TOKEN = r"(?i:gif|ｇｉｆ)"
 _LEADING_GIF_OPTION = re.compile(rf"^\s*{_GIF_TOKEN}(?=\s|$)")
 _GIF_SUFFIX = re.compile(rf"(?<!\S){_GIF_TOKEN}\s*$")
 _SUFFIX = re.compile(
-    rf"(?<!\S)(?P<value>(?P<gif>{_GIF_TOKEN})|\d+\s*[:：]\s*\d+|\d+(?:\.\d+)?\s*[kK])\s*$"
+    rf"(?<!\S)(?P<value>(?P<gif>{_GIF_TOKEN})|\d+\s*[:：]\s*\d+|\d+\s*[×xX*]\s*\d+|\d+(?:\.\d+)?\s*[kK])\s*$"
 )
 _SEPARATORS = " \t\r\n，,；;、。"
 
@@ -175,13 +180,17 @@ def parse_generation_options(prompt: str) -> GenerationOptions:
         if not match["gif"]:
             key = "aspect_ratio" if ":" in value or "：" in value else "resolution"
             normalized = re.sub(r"\s+", "", value).replace("：", ":").upper()
+            if key == "resolution":
+                normalized = normalized.replace("X", "×").replace("*", "×")
             supported = (
                 SUPPORTED_RESOLUTIONS
                 if key == "resolution"
                 else SUPPORTED_ASPECT_RATIOS
             )
             # Unknown trailing shorthand such as "8K" stays in the prompt.
-            if normalized not in supported:
+            if normalized not in supported and not (
+                key == "resolution" and is_pixel_resolution_syntax(normalized)
+            ):
                 break
         matches.append((start, end, key, value))
         suffix_end = start
@@ -193,14 +202,30 @@ def parse_generation_options(prompt: str) -> GenerationOptions:
             gif_requested = True
             continue
         value = re.sub(r"\s+", "", raw).replace("：", ":").upper()
+        if key == "resolution":
+            value = value.replace("X", "×").replace("*", "×")
+            if is_pixel_resolution_syntax(value):
+                value = canonical_pixel_resolution(value) or value
         supported = (
             SUPPORTED_RESOLUTIONS if key == "resolution" else SUPPORTED_ASPECT_RATIOS
         )
         label = "分辨率" if key == "resolution" else "宽高比"
-        if value not in supported:
+        custom_size_allowed = (
+            key == "resolution" and is_pixel_resolution_syntax(value)
+        )
+        if value not in supported and not custom_size_allowed:
+            hint = (
+                "；也可用 宽×高 自定义（仅 NovelAI 使用像素尺寸，64–1600、"
+                "64 的倍数、总像素≤1048576）"
+                if key == "resolution"
+                else ""
+            )
             return GenerationOptions(
                 prompt,
-                error=f"{label}参数无效：{raw or '未填写'}。支持的值：{'、'.join(supported)}",
+                error=(
+                    f"{label}参数无效：{raw or '未填写'}。"
+                    f"支持的值：{'、'.join(supported)}{hint}"
+                ),
             )
         if key in values and values[key] != value:
             return GenerationOptions(

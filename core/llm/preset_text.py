@@ -9,6 +9,7 @@ from __future__ import annotations
 from typing import Any
 
 from ..shared.constants import SUPPORTED_ASPECT_RATIOS, SUPPORTED_RESOLUTIONS
+from ..shared.resolution import normalize_novelai_resolution
 
 ASPECT_RATIO_OPTIONS = list(SUPPORTED_ASPECT_RATIOS)
 RESOLUTION_OPTIONS = list(SUPPORTED_RESOLUTIONS)
@@ -84,5 +85,8 @@ def validate_preset_options(aspect_ratio: str, resolution: str) -> str | None:
     if aspect_ratio and aspect_ratio not in ASPECT_RATIO_OPTIONS:
         return f"预设的 aspect_ratio 不支持: {aspect_ratio}"
     if resolution and resolution not in RESOLUTION_OPTIONS:
-        return f"预设的 resolution 不支持: {resolution}"
+        normalized, error = normalize_novelai_resolution(resolution)
+        if error or normalized is None:
+            detail = f"（{error}）" if error else ""
+            return f"预设的 resolution 不支持: {resolution}{detail}"
     return None

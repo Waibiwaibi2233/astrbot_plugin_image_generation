@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from base64 import b64decode
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from astrbot.api import logger
 
@@ -20,6 +20,9 @@ from ..generation.reference_collector import (
     collect_reference_images_from_templates,
     deduplicate_reference_images,
     download_reference_images,
+    filter_template_images_for_adapter,
+    merge_reference_images_by_priority,
+    validate_outfit_reference_mode,
 )
 from ..shared.logging import (
     format_log_event,
@@ -28,7 +31,18 @@ from ..shared.logging import (
     safe_log_error_body,
     safe_log_text,
 )
-from ..shared.types import ImageCapability, ImageData
+from ..shared.nai_reference import normalize_outfit_strength
+from ..shared.nai_clean_context import (
+    add_reference_metadata,
+    build_nai_clean_context,
+    build_prompt_sources,
+    collect_locked_tags,
+)
+from ..shared.resolution import (
+    infer_size_sources,
+    normalize_requested_resolution,
+)
+from ..shared.types import AdapterType, ImageCapability, ImageData
 from ..tasks.ids import new_task_id
 from ..tasks.models import GenerationTaskCreationError
 from .models import ImageGenerationSubmitResult, PublicAPIResultCode
@@ -63,6 +77,8 @@ async def submit_image_generation(
     resolution: str | None = None,
     reference_image_sources: ReferenceImageSource | None = None,
     reference_image_data: list[ReferenceImageData] | None = None,
+    outfit_reference_sources: ReferenceImageSource | None = None,
+    outfit_reference_strength: float = 1.0,
     presets: str | list[str] | None = None,
     personas: str | list[str] | None = None,
     is_admin: bool = False,
@@ -70,6 +86,7 @@ async def submit_image_generation(
     group_id: str | None = None,
     caller_type: str = "auto",
     requested_model: str | None = None,
+    reference_mode: str = "auto",
 ) -> ImageGenerationSubmitResult:
     """Prepare a background job for Page or the inter-plugin service."""
     scope = str(unified_msg_origin or "").strip()
@@ -94,6 +111,12 @@ async def submit_image_generation(
         if image_count is not None
         else plugin.config_manager.default_image_count
     )
+    explicit_aspect_ratio = (
+        str(aspect_ratio).strip() if is_explicit_size(aspect_ratio) else None
+    )
+    explicit_resolution = (
+        str(resolution).strip() if is_explicit_size(resolution) else None
+    )
     final_aspect_ratio = aspect_ratio or plugin.config_manager.default_aspect_ratio
     final_resolution = resolution or plugin.config_manager.default_resolution
     prompt, gif_requested = split_gif_prompt_option(prompt)
@@ -106,6 +129,7 @@ async def submit_image_generation(
         matched_personas,
         template_images,
         parse_error,
+        prompt_clean_context,
     ) = _build_prompt(
         plugin.config_manager,
         prompt=prompt,
@@ -127,6 +151,60 @@ async def submit_image_generation(
         return _submit_error(
             PublicAPIResultCode.EMPTY_PROMPT,
             "请提供图片生成提示词、预设或人设",
+        )
+    adapter_type = getattr(
+        getattr(generator, "adapter_config", None), "type", None
+    )
+    normalized_resolution, resolution_error = normalize_requested_resolution(
+        final_resolution, adapter_type
+    )
+    if resolution_error:
+        return _submit_error(
+            PublicAPIResultCode.REJECTED,
+            resolution_error,
+            error="invalid_resolution",
+        )
+    if normalized_resolution is not None:
+        final_resolution = normalized_resolution
+    size_sources: dict[str, str] | None = None
+    if adapter_type == AdapterType.NOVELAI:
+        size_sources = infer_size_sources(
+            aspect_ratio=final_aspect_ratio,
+            resolution=final_resolution,
+            default_aspect_ratio=plugin.config_manager.default_aspect_ratio,
+            default_resolution=plugin.config_manager.default_resolution,
+            matched_presets=matched_presets,
+            presets=plugin.config_manager.presets,
+            explicit_aspect_ratio=explicit_aspect_ratio,
+            explicit_resolution=explicit_resolution,
+            explicit_source="user",
+        )
+    outfit_strength = 1.0
+    if adapter_type == AdapterType.NOVELAI:
+        outfit_strength, outfit_error = normalize_outfit_strength(
+            outfit_reference_strength
+        )
+        if outfit_error:
+            return _submit_error(
+                PublicAPIResultCode.REJECTED,
+                outfit_error,
+                error="invalid_outfit_reference_strength",
+            )
+        outfit_strength = float(outfit_strength)
+    else:
+        # Outfit Reference is a NovelAI-only feature.
+        outfit_reference_sources = None
+    template_images = filter_template_images_for_adapter(
+        template_images, personas=matched_personas, generator=generator
+    )
+    if outfit_reference_sources and validate_outfit_reference_mode(
+        reference_mode, 1
+    ):
+        return _submit_error(
+            PublicAPIResultCode.REJECTED,
+            "Outfit Reference 仅支持精准参考模式；"
+            "请在参考方式选择自动或精准参考，不要选择图生图",
+            error="outfit_reference_img2img_conflict",
         )
 
     if use_usage_scope:
@@ -182,6 +260,41 @@ async def submit_image_generation(
             request_source=request_source,
             generator=generator,
         )
+        outfit_references: list[ImageData] = []
+        if outfit_reference_sources:
+            outfit_references = await download_reference_images(
+                plugin.image_processor,
+                outfit_reference_sources,
+                reference_label="服装参考",
+                task_id=task_id,
+                log_context="PublicAPI",
+                workspace_dir=plugin.image_processor.workspace_dir_for_origin(scope),
+            )
+        references, outfit_reference_count = merge_reference_images_by_priority(
+            references,
+            outfit_references,
+            task_id=task_id,
+            log_context="PublicAPI",
+        )
+
+        normalized_requested_mode = str(reference_mode or "auto").strip().lower()
+        if normalized_requested_mode not in {"auto", "precise", "img2img"}:
+            normalized_requested_mode = "auto"
+        final_reference_mode = ""
+        if adapter_type == AdapterType.NOVELAI and references:
+            final_reference_mode = (
+                "nai_img2img"
+                if normalized_requested_mode == "img2img"
+                else "nai_precise"
+            )
+        nai_clean_context = add_reference_metadata(
+            prompt_clean_context,
+            generator=generator,
+            image_count=len(references),
+            reference_mode=final_reference_mode,
+            outfit_reference_count=outfit_reference_count,
+            outfit_reference_strength=outfit_strength,
+        )
 
         preset_summary, preset_label = format_template_summary(
             matched_presets,
@@ -196,6 +309,7 @@ async def submit_image_generation(
             unified_msg_origin=scope,
             aspect_ratio=str(final_aspect_ratio),
             resolution=str(final_resolution),
+            size_sources=size_sources,
             image_count=requested_count,
             is_usage_limit_admin=safe_is_admin,
             sender_id=sender_id,
@@ -208,6 +322,10 @@ async def submit_image_generation(
             auto_send=False,
             model=resolved_model,
             requested_model=requested_model,
+            reference_mode=reference_mode,
+            outfit_reference_count=outfit_reference_count,
+            outfit_reference_strength=outfit_strength,
+            nai_clean_context=nai_clean_context or None,
         )
         logger.debug(
             f"{log_prefix('PublicAPI', task_id)} "
@@ -281,6 +399,7 @@ def _build_prompt(
     list[str],
     list[tuple[str, str]],
     str | None,
+    dict[str, Any],
 ]:
     (
         preset_prompts,
@@ -297,7 +416,7 @@ def _build_prompt(
         resolution=resolution,
     )
     if error:
-        return "", aspect_ratio, resolution, [], [], [], error
+        return "", aspect_ratio, resolution, [], [], [], error, {}
     (
         persona_prompts,
         aspect_ratio,
@@ -313,7 +432,10 @@ def _build_prompt(
         resolution=resolution,
     )
     if error:
-        return "", aspect_ratio, resolution, [], [], [], error
+        return "", aspect_ratio, resolution, [], [], [], error, {}
+    # Persona reference images belong to the same reference-image pipeline as
+    # preset images; the LLM tool and /生图 commands already merge both lists.
+    template_images.extend(persona_images)
     extra_prompt = str(prompt or "").strip()
     if config_manager.match_templates_in_prompt_body:
         (
@@ -349,6 +471,21 @@ def _build_prompt(
         persona_prompts=persona_prompts,
         extra_prompt=extra_prompt,
     )
+    prompt_sources = build_prompt_sources(
+        persona_prompts=persona_prompts,
+        persona_names=matched_personas,
+        preset_prompts=preset_prompts,
+        preset_names=matched_presets,
+        extra_prompt=extra_prompt,
+    )
+    clean_context = build_nai_clean_context(
+        locked_tags=collect_locked_tags(
+            persona_names=matched_personas,
+            personas=config_manager.personas,
+            fragments=[*persona_prompts, *preset_prompts, extra_prompt],
+        ),
+        sources=prompt_sources,
+    )
     return (
         final_prompt,
         aspect_ratio,
@@ -357,6 +494,7 @@ def _build_prompt(
         matched_personas,
         template_images,
         None,
+        clean_context,
     )
 
 

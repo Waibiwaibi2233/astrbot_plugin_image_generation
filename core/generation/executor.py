@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from typing import Any
 
 from astrbot.api import logger
 from astrbot.api.event import MessageChain
@@ -16,6 +17,14 @@ from ..formatting.result import (
 )
 from ..shared.constants import UNSPECIFIED_OPTION
 from ..shared.logging import log_prefix, safe_log_error_body, safe_log_text
+from ..shared.model_family import model_family_for
+from ..shared.nai_artist_pool import make_artist_plan, recent_artists, validate_artist_plan
+from ..shared.nai_clean_context import add_reference_metadata
+from ..shared.nai_reference import normalize_outfit_strength
+from ..shared.resolution import (
+    resolve_novelai_canvas,
+    validate_novelai_target_canvas,
+)
 from ..shared.types import (
     AdapterType,
     GenerationRequest,
@@ -28,6 +37,9 @@ from ..tasks.manager import TaskManager
 from ..tasks.usage import UsageManager
 from .image_processor import ImageProcessor
 from .image_utils import validate_aspect_ratio, validate_resolution
+from .nai_prompt_cleaner import NAIPromptCleaner
+from .nai_task_state import normalize_requested_reference_mode
+from .prompt_cleaner import PromptCleaner
 from .reference_collector import ensure_image_data
 
 LOG = log_prefix("GenerationExecutor")
@@ -66,6 +78,8 @@ class GenerationExecutor:
         self.usage_manager = usage_manager
         self.safety_auditor = safety_auditor
         self.generator_pool = generator_pool
+        self.prompt_cleaner = PromptCleaner(config_manager, context)
+        self.nai_prompt_cleaner = NAIPromptCleaner(config_manager, context)
         self.generator: ImageGenerator | None = None
         self.request_semaphore: asyncio.Semaphore | None = None
 
@@ -83,6 +97,97 @@ class GenerationExecutor:
             self.config_manager.max_concurrent_tasks
         )
 
+    def _get_task_record(self, task_id: str) -> Any:
+        getter = getattr(self.task_manager, "get_generation_task", None)
+        if not callable(getter):
+            return None
+        try:
+            return getter(task_id)
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _update_task_nai_state(self, task_id: str, **changes: Any) -> bool:
+        """Persist NAI state; return False when the durable write failed."""
+        updater = getattr(self.task_manager, "update_generation_task_nai_state", None)
+        if not callable(updater):
+            logger.error(
+                f"{log_prefix('Task', task_id)} TaskManager 缺少 NAI 状态持久化接口"
+            )
+            return False
+        try:
+            updater(task_id, **changes)
+            return True
+        except Exception as exc:  # noqa: BLE001
+            logger.error(
+                f"{log_prefix('Task', task_id)} NAI 关键任务状态保存失败: "
+                f"{safe_log_text(type(exc).__name__, 80)}: "
+                f"{safe_log_text(str(exc), 160)}"
+            )
+            return False
+
+    @staticmethod
+    def _cleaner_meta(result: Any) -> dict[str, Any]:
+        if result is None:
+            return {}
+        return {
+            "finish_reason": getattr(result, "finish_reason", None),
+            "prompt_tokens": getattr(result, "prompt_tokens", None),
+            "completion_tokens": getattr(result, "completion_tokens", None),
+            "total_tokens": getattr(result, "total_tokens", None),
+            "elapsed_seconds": getattr(result, "elapsed_seconds", 0.0),
+            "attempts": getattr(result, "attempts", 1),
+            "nai_positive_tokens": getattr(result, "nai_positive_tokens", None),
+            "nai_negative_tokens": getattr(result, "nai_negative_tokens", None),
+            "nai_token_limit": getattr(result, "nai_token_limit", None),
+        }
+
+    async def _fail_before_generation(
+        self,
+        task_id: str,
+        error: str,
+        *,
+        unified_msg_origin: str,
+        deliver_via_ai: bool,
+        auto_send: bool,
+        task_log: str,
+    ) -> None:
+        """Fail a task before spending generation credits and release quota."""
+        logger.warning(f"{task_log} {safe_log_text(error, 300)}")
+        try:
+            self.task_manager.mark_generation_task_failed(task_id, error)
+        except Exception:  # noqa: BLE001
+            # The in-memory record is normally already failed before the
+            # persistence attempt.  Keep the quota release/reply path alive even
+            # when the disk is unwritable.
+            logger.warning(
+                f"{task_log} 标记 NAI 任务失败时持久化异常", exc_info=True
+            )
+        try:
+            self.settle_generation_task_quota_once(task_id, actual_count=0)
+        except Exception:  # noqa: BLE001
+            logger.warning(
+                f"{task_log} 释放 NAI 任务额度预留失败", exc_info=True
+            )
+        if (
+            unified_msg_origin
+            and auto_send
+            and not deliver_via_ai
+            and getattr(self, "context", None) is not None
+        ):
+            try:
+                sent = await self.context.send_message(
+                    unified_msg_origin,
+                    MessageChain().message(
+                        format_generation_failure_message(error)
+                    ),
+                )
+                if sent:
+                    self.task_manager.mark_generation_task_delivered(task_id)
+            except Exception:  # noqa: BLE001
+                logger.warning(
+                    f"{task_log} 发送 NAI 清洗失败提示失败", exc_info=True
+                )
+
     async def generate_and_send_image_async(
         self,
         prompt: str,
@@ -99,6 +204,13 @@ class GenerationExecutor:
         generator: ImageGenerator | None = None,
         existing_result_paths: list[str] | None = None,
         existing_result_count: int = 0,
+        personas: list[str] | None = None,
+        requested_reference_mode: str = "auto",
+        outfit_reference_count: int = 0,
+        outfit_reference_strength: float = 1.0,
+        nai_clean_context: dict[str, Any] | None = None,
+        target_canvas: dict[str, Any] | None = None,
+        size_sources: dict[str, str] | None = None,
     ) -> None:
         """Generate images and optionally send them to the user.
 
@@ -120,6 +232,15 @@ class GenerationExecutor:
                 plugin reload for a partially completed task.
             existing_result_count: Number of primary generated images already
                 produced before reload.
+            personas: Image-generation persona names selected for this task.
+            requested_reference_mode: ``auto`` (default), ``precise`` or
+                ``img2img``. For NAI, auto with references uses precise
+                reference; only an explicit ``img2img`` selects img2img.
+            outfit_reference_count: Number of trailing images that are NAI
+                Outfit References (``base_caption=costume``).
+            outfit_reference_strength: NAI Outfit Reference strength, 1.0–1.5.
+            nai_clean_context: Optional metadata context for the NAI prompt
+                cleaner (style/preset, locked tags, reference metadata, sources).
         """
         active_generator = generator or self.generator
         if not active_generator or not active_generator.adapter:
@@ -137,6 +258,8 @@ class GenerationExecutor:
 
         capabilities = active_generator.adapter.get_capabilities()
         task_log = log_prefix("Task", task_id)
+        adapter_config = getattr(active_generator, "adapter_config", None)
+        adapter_type = getattr(adapter_config, "type", None)
         logger.debug(
             f"{task_log} 请求尺寸: 宽高比={safe_log_text(aspect_ratio)}，"
             f"分辨率={safe_log_text(resolution)}"
@@ -173,9 +296,63 @@ class GenerationExecutor:
         final_ar = validate_aspect_ratio(aspect_ratio) or None
         if final_ar == UNSPECIFIED_OPTION:
             final_ar = None
-        final_res = validate_resolution(resolution)
-        if final_res == UNSPECIFIED_OPTION:
-            final_res = None
+        resolved_target_canvas: dict[str, Any] | None = None
+        if adapter_type == AdapterType.NOVELAI:
+            record_for_canvas = self._get_task_record(task_id)
+            persisted_target = getattr(record_for_canvas, "target_canvas", None)
+            canvas_input = target_canvas or persisted_target or None
+            if canvas_input:
+                canvas, canvas_error = validate_novelai_target_canvas(
+                    canvas_input
+                )
+            else:
+                canvas, canvas_error = resolve_novelai_canvas(
+                    aspect_ratio=aspect_ratio,
+                    resolution=resolution,
+                    size_sources=size_sources,
+                )
+            if canvas_error or canvas is None:
+                self.task_manager.mark_generation_task_failed(
+                    task_id, canvas_error or "NovelAI 画幅解析失败"
+                )
+                logger.warning(
+                    f"{task_log} 画幅无效: "
+                    f"{safe_log_text(canvas_error or 'NovelAI 画幅解析失败')}"
+                )
+                return
+            resolved_target_canvas = canvas.to_target_dict()
+            final_ar = canvas.aspect_ratio
+            final_res = f"{canvas.width}×{canvas.height}"
+            # Persist the exact canvas before the cleaner or any paid request.
+            # Newly created tasks already contain it; this also covers resumed
+            # and direct executor calls with an equivalent resolved canvas.
+            result_sources = dict(size_sources or {})
+            if not result_sources.get("effective"):
+                result_sources["effective"] = canvas.source
+            if (
+                persisted_target != resolved_target_canvas
+                or dict(getattr(record_for_canvas, "size_sources", {}) or {})
+                != result_sources
+            ):
+                if not self._update_task_nai_state(
+                    task_id,
+                    target_canvas=resolved_target_canvas,
+                    size_sources=result_sources,
+                ):
+                    await self._fail_before_generation(
+                        task_id,
+                        "NovelAI 最终画布状态保存失败；已停止生图，"
+                        "未发出任何付费请求",
+                        unified_msg_origin=unified_msg_origin,
+                        deliver_via_ai=deliver_via_ai,
+                        auto_send=auto_send,
+                        task_log=task_log,
+                    )
+                    return
+        else:
+            final_res = validate_resolution(resolution)
+            if final_res == UNSPECIFIED_OPTION:
+                final_res = None
 
         images: list[ImageData] = []
         if images_data:
@@ -192,6 +369,309 @@ class GenerationExecutor:
             f"分辨率={safe_log_text(final_res or UNSPECIFIED_OPTION)}"
         )
 
+        normalized_requested_mode = normalize_requested_reference_mode(
+            requested_reference_mode
+        )
+        reference_mode = ""
+        if adapter_type == AdapterType.NOVELAI and images:
+            reference_mode = (
+                "nai_img2img"
+                if normalized_requested_mode == "img2img"
+                else "nai_precise"
+            )
+        try:
+            outfit_count = int(outfit_reference_count or 0)
+        except (TypeError, ValueError):
+            outfit_count = 0
+        if adapter_type != AdapterType.NOVELAI:
+            outfit_count = 0
+        elif outfit_count < 0 or outfit_count > len(images):
+            message = (
+                "服装参考数量超出参考图数量，无法对齐参考角色元数据；"
+                "已停止生图"
+            )
+            self._update_task_nai_state(
+                task_id, nai_clean_status="failed"
+            )
+            await self._fail_before_generation(
+                task_id,
+                message,
+                unified_msg_origin=unified_msg_origin,
+                deliver_via_ai=deliver_via_ai,
+                auto_send=auto_send,
+                task_log=task_log,
+            )
+            return
+        outfit_strength, outfit_error = normalize_outfit_strength(
+            outfit_reference_strength
+        )
+        if outfit_strength is None:
+            outfit_strength = 1.0
+        if outfit_count and outfit_error:
+            self.task_manager.mark_generation_task_failed(task_id, outfit_error)
+            logger.warning(
+                f"{task_log} 服装参考强度无效: {safe_log_text(outfit_error)}"
+            )
+            return
+        if outfit_count and reference_mode == "nai_img2img":
+            message = (
+                "Outfit Reference 仅支持精准参考模式；"
+                "请在参考方式选择自动或精准参考，不要选择图生图"
+            )
+            self.task_manager.mark_generation_task_failed(task_id, message)
+            logger.warning(f"{task_log} {message}")
+            return
+        negative_prompt: str | None = None
+        if adapter_type == AdapterType.NOVELAI:
+            # NAI uses its own adapter prompt cleaner. When enabled, any
+            # cleaner failure must stop the task before spending NAI credits.
+            record = self._get_task_record(task_id)
+            previous_clean_status = str(
+                getattr(record, "nai_clean_status", "") or ""
+            )
+            extra = getattr(adapter_config, "extra", {}) or {}
+            original_negative = str(extra.get("negative_prompt") or "")
+            quality_preset = str(extra.get("quality_preset") or "standard").strip().lower() or "standard"
+            persisted_artist_plan = (getattr(record, "nai_clean_context", None) or {}).get("artist_plan")
+            clean_context = add_reference_metadata(
+                nai_clean_context,
+                generator=active_generator,
+                image_count=len(images),
+                reference_mode=reference_mode,
+                outfit_reference_count=outfit_count,
+                outfit_reference_strength=outfit_strength,
+            )
+
+            async def _persist_nai_state_or_fail(
+                step: str, **changes: Any
+            ) -> bool:
+                if self._update_task_nai_state(task_id, **changes):
+                    return True
+                save_error = (
+                    f"NAI 关键任务状态保存失败（{step}）；"
+                    "未发出任何后续付费请求，已停止任务并结算额度"
+                )
+                await self._fail_before_generation(
+                    task_id,
+                    save_error,
+                    unified_msg_origin=unified_msg_origin,
+                    deliver_via_ai=deliver_via_ai,
+                    auto_send=auto_send,
+                    task_log=task_log,
+                )
+                return False
+
+            if previous_clean_status not in {
+                "",
+                "pending",
+                "cleaning",
+                "cleaned",
+                "disabled",
+            }:
+                error = (
+                    "任务记录的 NAI 提示词清洗状态无效，已停止生图；"
+                    "请重新提交任务"
+                )
+                self._update_task_nai_state(
+                    task_id, nai_clean_status="failed"
+                )
+                await self._fail_before_generation(
+                    task_id,
+                    error,
+                    unified_msg_origin=unified_msg_origin,
+                    deliver_via_ai=deliver_via_ai,
+                    auto_send=auto_send,
+                    task_log=task_log,
+                )
+                return
+            if previous_clean_status == "cleaning":
+                error = (
+                    "上次 NAI 提示词清洗状态不确定，为避免重复付费清洗，"
+                    "已停止；请重新提交任务"
+                )
+                self._update_task_nai_state(
+                    task_id, nai_clean_status="failed"
+                )
+                await self._fail_before_generation(
+                    task_id,
+                    error,
+                    unified_msg_origin=unified_msg_origin,
+                    deliver_via_ai=deliver_via_ai,
+                    auto_send=auto_send,
+                    task_log=task_log,
+                )
+                return
+            if previous_clean_status == "cleaned":
+                persisted_positive = str(
+                    getattr(record, "cleaned_prompt", "") or ""
+                ).strip()
+                persisted_negative = str(
+                    getattr(record, "cleaned_negative_prompt", "") or ""
+                ).strip()
+                if not persisted_positive or not persisted_negative:
+                    error = (
+                        "任务记录缺少已清洗的正面或负面提示词，无法安全恢复；"
+                        "请重新提交任务"
+                    )
+                    self._update_task_nai_state(
+                        task_id, nai_clean_status="failed"
+                    )
+                    await self._fail_before_generation(
+                        task_id,
+                        error,
+                        unified_msg_origin=unified_msg_origin,
+                        deliver_via_ai=deliver_via_ai,
+                        auto_send=auto_send,
+                        task_log=task_log,
+                    )
+                    return
+                prompt = persisted_positive
+                negative_prompt = persisted_negative
+                if not await _persist_nai_state_or_fail(
+                    "确认沿用的清洗结果",
+                    effective_reference_mode=reference_mode,
+                    nai_clean_context=clean_context,
+                ):
+                    return
+                logger.info(
+                    "[ImageGen] NovelAI 沿用任务记录中已清洗的正负面词，跳过重复清洗"
+                )
+            elif previous_clean_status == "disabled":
+                negative_prompt = original_negative
+                if not await _persist_nai_state_or_fail(
+                    "确认沿用的参考上下文",
+                    effective_reference_mode=reference_mode,
+                    nai_clean_context=clean_context,
+                ):
+                    return
+                logger.info("[ImageGen] NAI 提示词清洗器在任务中已显式停用，原生提示词直通")
+            else:
+                if not await _persist_nai_state_or_fail(
+                    "记录参考上下文",
+                    effective_reference_mode=reference_mode,
+                    nai_clean_context=clean_context,
+                ):
+                    return
+                if self.nai_prompt_cleaner.is_enabled():
+                    try:
+                        if persisted_artist_plan is not None:
+                            artist_plan = validate_artist_plan(persisted_artist_plan)
+                        else:
+                            artist_plan = make_artist_plan(
+                                categories=clean_context.get("artist_categories"),
+                                count=clean_context.get("artist_count"),
+                                recent=recent_artists(self.task_manager, record),
+                                explicit_prompt=prompt,
+                            )
+                        clean_context["artist_plan"] = artist_plan
+                    except Exception as exc:
+                        logger.warning(f"{task_log} NAI 画师候选库无效: {type(exc).__name__}")
+                        await self._fail_before_generation(
+                            task_id, "NAI 画师候选库读取或校验失败；已停止生图",
+                            unified_msg_origin=unified_msg_origin,
+                            deliver_via_ai=deliver_via_ai, auto_send=auto_send,
+                            task_log=task_log,
+                        )
+                        return
+                    if not await _persist_nai_state_or_fail(
+                        "记录清洗中状态及本次画师候选",
+                        nai_clean_status="cleaning",
+                        nai_clean_context=clean_context,
+                    ):
+                        return
+                    clean_exception = ""
+                    try:
+                        nai_cleaned = await self.nai_prompt_cleaner.clean(
+                            prompt,
+                            negative=original_negative,
+                            quality_preset=quality_preset,
+                            style_preset=(clean_context or {}).get("style_preset"),
+                            locked_tags=(clean_context or {}).get("locked_tags"),
+                            references=(clean_context or {}).get("references"),
+                            sources=(clean_context or {}).get("sources"),
+                            target_canvas=resolved_target_canvas,
+                            artist_plan=artist_plan,
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        nai_cleaned = None
+                        clean_exception = type(exc).__name__
+                        logger.warning(
+                            f"{task_log} NAI 提示词清洗器调用异常: {clean_exception}"
+                        )
+                    meta = self._cleaner_meta(nai_cleaned)
+                    if clean_exception:
+                        error = (
+                            "NAI 提示词清洗失败：清洗器调用异常"
+                            f"（{clean_exception}）；已停止生图"
+                        )
+                    elif nai_cleaned is None:
+                        error = (
+                            "NAI 提示词清洗器已启用但没有返回结果；已停止生图"
+                        )
+                    elif nai_cleaned.error:
+                        error = f"NAI 提示词清洗失败：{nai_cleaned.error}"
+                    else:
+                        error = ""
+                    if error:
+                        self._update_task_nai_state(
+                            task_id,
+                            nai_clean_status="failed",
+                            nai_cleaner_meta=meta,
+                        )
+                        await self._fail_before_generation(
+                            task_id,
+                            error,
+                            unified_msg_origin=unified_msg_origin,
+                            deliver_via_ai=deliver_via_ai,
+                            auto_send=auto_send,
+                            task_log=task_log,
+                        )
+                        return
+                    prompt = nai_cleaned.positive
+                    negative_prompt = nai_cleaned.negative
+                    if not await _persist_nai_state_or_fail(
+                        "保存清洗结果",
+                        nai_clean_status="cleaned",
+                        cleaned_prompt=prompt,
+                        cleaned_negative_prompt=negative_prompt,
+                        nai_cleaner_meta=meta,
+                    ):
+                        return
+                    logger.info(
+                        "[ImageGen] NovelAI 提示词清洗器已整理最终正负面提示词"
+                    )
+                    if nai_cleaned.warnings:
+                        logger.warning(
+                            "[ImageGen] NovelAI 提示词清洗器 warnings: "
+                            + safe_log_text("; ".join(nai_cleaned.warnings), 500)
+                        )
+                else:
+                    # Only an explicit disabled switch allows raw prompt pass-through.
+                    if not await _persist_nai_state_or_fail(
+                        "记录清洗器停用状态",
+                        nai_clean_status="disabled",
+                    ):
+                        return
+                    negative_prompt = original_negative
+                    logger.info(
+                        "[ImageGen] NAI 提示词清洗器已显式停用，原生提示词直通"
+                    )
+        else:
+            cleaned_prompt = await self.prompt_cleaner.clean(prompt, unified_msg_origin)
+            if cleaned_prompt:
+                logger.info("[ImageGen] 提示词清洗器已整理最终提示词")
+                self.task_manager.set_generation_task_cleaned_prompt(task_id, cleaned_prompt)
+                prompt = cleaned_prompt
+
+        if adapter_type == AdapterType.NOVELAI:
+            # Persist before any paid request. A resume of an in-flight task
+            # must fail instead of silently submitting the same request again.
+            if not await _persist_nai_state_or_fail(
+                "记录已发起生图请求",
+                nai_generation_attempted=True,
+            ):
+                return
+
         try:
             await self._do_generate_and_send(
                 prompt,
@@ -205,6 +685,13 @@ class GenerationExecutor:
                 deliver_via_ai,
                 auto_send,
                 gif_requested=gif_requested,
+                negative_prompt=negative_prompt,
+                reference_mode=reference_mode,
+                outfit_reference_count=outfit_count,
+                outfit_reference_strength=outfit_strength,
+                nai_clean_context=nai_clean_context,
+                target_canvas=resolved_target_canvas,
+                size_sources=dict(size_sources or {}),
                 generator=active_generator,
                 existing_result_paths=existing_result_paths,
                 existing_result_count=existing_result_count,
@@ -252,6 +739,13 @@ class GenerationExecutor:
         auto_send: bool = True,
         *,
         gif_requested: bool = False,
+        negative_prompt: str | None = None,
+        reference_mode: str = "",
+        outfit_reference_count: int = 0,
+        outfit_reference_strength: float = 1.0,
+        nai_clean_context: dict[str, Any] | None = None,
+        target_canvas: dict[str, Any] | None = None,
+        size_sources: dict[str, str] | None = None,
         generator: ImageGenerator | None = None,
         existing_result_paths: list[str] | None = None,
         existing_result_count: int = 0,
@@ -290,8 +784,14 @@ class GenerationExecutor:
                 images=converted_images,
                 aspect_ratio=aspect_ratio,
                 resolution=resolution,
+                target_canvas=target_canvas,
+                size_sources=size_sources,
                 image_count=image_count,
                 gif_requested=gif_requested,
+                negative_prompt=negative_prompt,
+                reference_mode=reference_mode,
+                outfit_reference_count=outfit_reference_count,
+                outfit_reference_strength=outfit_reference_strength,
                 generator=active_generator,
                 start_index=preserved_count + 1,
                 initial_generated_count=preserved_count,
@@ -458,8 +958,14 @@ class GenerationExecutor:
         images: list[ImageData],
         aspect_ratio: str | None,
         resolution: str | None,
+        target_canvas: dict[str, Any] | None,
+        size_sources: dict[str, str] | None,
         image_count: int,
         gif_requested: bool = False,
+        negative_prompt: str | None = None,
+        reference_mode: str = "",
+        outfit_reference_count: int = 0,
+        outfit_reference_strength: float = 1.0,
         generator: ImageGenerator | None = None,
         start_index: int = 1,
         initial_generated_count: int = 0,
@@ -502,9 +1008,15 @@ class GenerationExecutor:
                 self._generate_one_image_request(
                     GenerationRequest(
                         prompt=prompt,
+                        negative_prompt=negative_prompt,
+                        reference_mode=reference_mode,
+                        outfit_reference_count=outfit_reference_count,
+                        outfit_reference_strength=outfit_reference_strength,
                         images=images,
                         aspect_ratio=aspect_ratio,
                         resolution=resolution,
+                        target_canvas=target_canvas,
+                        size_sources=dict(size_sources or {}),
                         task_id=task_id,
                         batch_index=current_index,
                         batch_count=image_count,
@@ -717,8 +1229,14 @@ class GenerationExecutor:
 
         if not self.generator_pool or not primary_key:
             return primary_result, primary_key
-        if getattr(active_generator.adapter_config, "type", None) == AdapterType.NOVELAI:
-            # The provider may have billed a request even if the response is lost.
+        primary_adapter_type = getattr(
+            getattr(active_generator, "adapter_config", None), "type", None
+        )
+        if primary_adapter_type == AdapterType.NOVELAI:
+            logger.info(
+                "[ImageGen] NAI 请求失败后不自动重试或跨模型回退，"
+                "避免重复付费请求"
+            )
             return primary_result, primary_key
 
         candidates = self.config_manager.resolve_failover_candidates(primary_key)
@@ -732,10 +1250,19 @@ class GenerationExecutor:
             else "模型未返回图片"
         )
         attempt_errors = [f"{primary_key}: {primary_error}"]
+        primary_family = model_family_for(
+            primary_key,
+            getattr(active_generator, "adapter_config", None),
+        )
 
         for cand_key, reason, cand_cfg in candidates:
-            if getattr(cand_cfg, "type", None) == AdapterType.NOVELAI:
-                # Avoid initiating a paid NAI request as an automatic fallback.
+            candidate_family = model_family_for(cand_key, cand_cfg)
+            if candidate_family != primary_family:
+                logger.info(
+                    f"{task_log} 跳过跨模型家族回退: "
+                    f"{safe_log_text(primary_family)} -> "
+                    f"{safe_log_text(candidate_family)}"
+                )
                 continue
             cand_gen = self.generator_pool.get_or_create(cand_cfg)
             if not cand_gen.adapter:
@@ -773,6 +1300,10 @@ class GenerationExecutor:
 
             cand_request = GenerationRequest(
                 prompt=request.prompt,
+                negative_prompt=request.negative_prompt,
+                reference_mode=request.reference_mode,
+                outfit_reference_count=request.outfit_reference_count,
+                outfit_reference_strength=request.outfit_reference_strength,
                 images=request.images,
                 aspect_ratio=(
                     request.aspect_ratio
@@ -784,6 +1315,8 @@ class GenerationExecutor:
                     if (cand_caps & ImageCapability.RESOLUTION)
                     else None
                 ),
+                target_canvas=request.target_canvas,
+                size_sources=dict(request.size_sources or {}),
                 task_id=request.task_id,
                 batch_index=request.batch_index,
                 batch_count=request.batch_count,
