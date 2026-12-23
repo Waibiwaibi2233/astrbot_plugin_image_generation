@@ -1,12 +1,14 @@
-# 通用生图插件 (Image Generation)
+# 通用生图插件 · 社区增强版 (Image Generation)
 
-![:name](https://count.getloli.com/@astrbot_plugin_image_generation?name=astrbot_plugin_image_generation&theme=miku&padding=7&offset=0&align=top&scale=1&pixelated=1&darkmode=auto)
+> 非官方社区增强版，基于 [Railgun19457/astrbot_plugin_image_generation](https://github.com/Railgun19457/astrbot_plugin_image_generation) v2.2.3（上游 master 提交 `afd44b9`）。保留原作者与贡献者署名，以及 AGPL-3.0 许可证。本分支修改日期：2026-12-23。请勿与上游官方发布混淆。
+>
+> 新增功能：NovelAI V5 兼容接口、独立可选的 NAI 提示词优化器、画幅来源优先级和画布校验、角色/服装精准参考、可选画师候选库及本地质量检查；保留其他供应商和原审核机制。详见 [社区版配置与使用](docs/community-novelai.md)。没有预置第三方中转、私人角色或画师名单；API 密钥和服务地址由部署者自行配置。
 
 面向 AstrBot 的通用图像生成插件，支持多供应商、文生图、图生图、LLM 工具调用、预设/人设、任务队列、限流、历史记录和安全审核。
 
 ## 功能
 
-- **多供应商与多适配器**：内置 Gemini、OpenAI Chat/Images、火山方舟、Gitee AI、硅基流动、Agnes AI、Grok、Codex Responses、ModelScope、自定义 HTTP 和 ComfyUI 工作流；每个供应商可独立配置接口、代理、密钥、模型和能力，多个 Key 自动轮询。
+- **多供应商与多适配器**：内置 Gemini、OpenAI Chat/Images、火山方舟、Gitee AI、硅基流动、Agnes AI、Grok、Codex Responses、ModelScope、自定义 HTTP、NovelAI V5 兼容接口和 ComfyUI 工作流；每个供应商可独立配置接口、代理、密钥、模型和能力，多个 Key 自动轮询。
 - **文生图与图生图**：自动收集当前消息、引用消息、@ 用户头像、预设参考图和人设参考图；模型不支持图生图时自动忽略参考图。
 - **引用/转发取词**：引用消息或合并转发卡片会取第一层文字并入提示词（最多 1000 字符），不取其中的图片。
 - **任务体系**：支持多图生成、请求级并发、任务级队列和分批发送；可查看/取消任务，任务历史与生成图片均可持久化。

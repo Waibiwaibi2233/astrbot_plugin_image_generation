@@ -180,6 +180,8 @@ class TaskManager(
         requested_count: int,
         aspect_ratio: str,
         resolution: str,
+        target_canvas: dict[str, Any] | None = None,
+        size_sources: dict[str, str] | None = None,
         conversation_id: str = "",
         model: str = "",
         preset: str | None = None,
@@ -197,6 +199,11 @@ class TaskManager(
         gif_requested: bool = False,
         reference_image_paths: list[str] | None = None,
         wakeup_meta: dict[str, Any] | None = None,
+        nai_clean_context: dict[str, Any] | None = None,
+        requested_reference_mode: str = "auto",
+        outfit_reference_count: int = 0,
+        outfit_reference_strength: float = 1.0,
+        reference_fingerprints: list[str] | None = None,
         terminal_callback: GenerationTaskCallback | None = None,
     ) -> GenerationTaskRecord:
         """Create and enqueue an image generation task."""
@@ -226,6 +233,8 @@ class TaskManager(
             requested_count=safe_requested_count,
             aspect_ratio=aspect_ratio,
             resolution=resolution,
+            target_canvas=dict(target_canvas or {}),
+            size_sources=dict(size_sources or {}),
             model=str(model or "").strip(),
             preset=preset,
             preset_label=preset_label,
@@ -246,6 +255,13 @@ class TaskManager(
             gif_requested=bool(gif_requested),
             reference_image_paths=list(reference_image_paths or []),
             wakeup_meta=dict(wakeup_meta or {}),
+            nai_clean_context=dict(nai_clean_context or {}),
+            requested_reference_mode=str(requested_reference_mode or "auto"),
+            outfit_reference_count=max(0, int(outfit_reference_count or 0)),
+            outfit_reference_strength=float(outfit_reference_strength or 1.0),
+            reference_fingerprints=list(reference_fingerprints or []),
+            reference_state_version=2,
+            nai_clean_status="pending",
         )
         self._generation_tasks[task_id] = record
         self._generation_terminal_notified.discard(task_id)
@@ -522,6 +538,72 @@ class TaskManager(
             for record in self._generation_tasks.values()
             if record.status == GenerationTaskStatus.QUEUED
         )
+
+    def set_generation_task_cleaned_prompt(self, task_id: str, cleaned_prompt: str) -> None:
+        """Store the cleaner output for the task detail view."""
+        record = self._generation_tasks.get(task_id)
+        if not record:
+            return
+        record.cleaned_prompt = str(cleaned_prompt or "")
+        with suppress(Exception):
+            self._save_generation_tasks()
+
+    def update_generation_task_nai_state(
+        self, task_id: str, **changes: Any
+    ) -> None:
+        """Persist NAI-specific state needed for safe resume and audit.
+
+        Unlike best-effort UI/cache updates, NAI execution state is a
+        precondition for paid cleaning/generation.  A failed disk write must
+        surface to the caller and must not leave the in-memory record claiming
+        that the new state was persisted.
+        """
+        record = self._generation_tasks.get(task_id)
+        if not record:
+            return
+        allowed = {
+            "requested_reference_mode",
+            "effective_reference_mode",
+            "outfit_reference_count",
+            "outfit_reference_strength",
+            "reference_fingerprints",
+            "reference_state_version",
+            "nai_clean_context",
+            "nai_clean_status",
+            "nai_cleaner_meta",
+            "nai_generation_attempted",
+            "cleaned_prompt",
+            "cleaned_negative_prompt",
+            "target_canvas",
+            "size_sources",
+        }
+        pending: dict[str, Any] = {}
+        for key, value in changes.items():
+            if key not in allowed:
+                continue
+            if key in {
+                "nai_cleaner_meta",
+                "nai_clean_context",
+                "target_canvas",
+                "size_sources",
+            }:
+                value = dict(value or {})
+            elif key == "reference_fingerprints":
+                value = list(value or [])
+            elif key in {"nai_generation_attempted"}:
+                value = bool(value)
+            pending[key] = value
+        previous = {key: getattr(record, key) for key in pending}
+        try:
+            for key, value in pending.items():
+                setattr(record, key, value)
+            self._save_generation_tasks()
+        except Exception:
+            # Restore the last known durable values; callers must treat this
+            # task as failed rather than spending credits with uncertain state.
+            for key, value in previous.items():
+                setattr(record, key, value)
+            raise
 
     def _save_generation_tasks(self) -> None:
         """Persist serializable generation task metadata to disk."""

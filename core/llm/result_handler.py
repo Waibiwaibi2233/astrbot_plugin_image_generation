@@ -51,6 +51,16 @@ IMAGE_GENERATION_TASK_WOKE_SYSTEM_PROMPT = (
     "4. When you do report, send everything the user should see in one call: images "
     "with type='image' and the given path, wording with type='plain'. Send each "
     "image at most once.\n"
+    "5. Never put voice markers such as 〔语音〕 or 〔语音:撒娇〕 into `plain` text. "
+    "This channel does not synthesize voice, so the marker would be delivered "
+    "literally to the user. Plain wording only; if a spoken line is wanted, "
+    "say it in ordinary text instead.\n"
+    "# CAPTION RULES\n"
+    "When writing the plain-text caption for an image:\n"
+    "- Base the caption only on this image and the original user request.\n"
+    "- Do not copy, repeat, or paraphrase captions already sent earlier in the "
+    "conversation history; they were written for other images. Write fresh "
+    "wording for this image.\n"
     "# IMAGE GENERATION TASK CONTEXT\n"
     "The completed task payload is provided in the user message."
 )
@@ -235,9 +245,6 @@ class LLMResultHandler:
 
         for file_path in pending_paths:
             chain.file_image(file_path)
-        info_parts = [f"🧾 任务ID: {record.task_id}"]
-        info_parts.append(f"🖼️ 数量: {len(pending_paths)}张")
-        chain.message("\n" + "\n".join(info_parts))
         return chain
 
     async def _send_fallback(
@@ -263,7 +270,7 @@ class LLMResultHandler:
             for path in record.result_paths
             if delivery_reference_key(path) not in sent_keys
         ]
-        if not pending_paths and (record.result_paths or record.delivered):
+        if not pending_paths and not record.error:
             return ""
 
         logger.warning(
@@ -679,6 +686,7 @@ class LLMResultHandler:
         if result.reset_coro:
             await result.reset_coro
         response = await self._deliver_result(record, result.agent_runner, tool)
+        event.clear_result()
         if event.is_stopped() or result.agent_runner.was_aborted():
             return
         delivered_text = "\n".join(tool.delivered_texts).strip()
@@ -779,6 +787,7 @@ class LLMResultHandler:
                 if not record.conversation_id:
                     record.conversation_id = conversation.cid
 
+        # Use the provider configured for this conversation.
         provider = await self.context.get_using_provider_async(origin)
         if provider is None:
             raise RuntimeError("No chat provider available for the image result")
@@ -824,6 +833,7 @@ class LLMResultHandler:
             active_event_registry.unregister_agent_stop_callback(
                 event, runner.request_stop
             )
+        event.clear_result()
         if event.is_stopped() or runner.was_aborted() or conversation is None:
             return
         delivered_text = "\n".join(tool.delivered_texts).strip()
@@ -871,10 +881,24 @@ class LLMResultHandler:
             supports_image_input=supports_images,
             delivery_paths=delivery_paths,
         )
+        system_prompt = IMAGE_GENERATION_TASK_WOKE_SYSTEM_PROMPT
+        if record.status == GenerationTaskStatus.FAILED:
+            system_prompt += (
+                "\n\n# FAILED TASK RULE\n"
+                "This task failed. You MUST call `send_message_to_user` with one short "
+                "plain-text notice telling the user the image was not generated. "
+                "Do not stay silent and do not call `generate_image` again.\n"
+            )
         req = ProviderRequest(
             conversation=conversation,
-            contexts=json.loads(conversation.history or "[]") if conversation else [],
-            system_prompt=IMAGE_GENERATION_TASK_WOKE_SYSTEM_PROMPT,
+            # 唤醒只需最近 4 轮上下文即可判断是否发送并配文；完整历史会让每次
+            # 唤醒多花约 8000 tokens，故截断到最近 8 条消息。
+            contexts=(
+                json.loads(conversation.history or "[]")[-8:]
+                if conversation
+                else []
+            ),
+            system_prompt=system_prompt,
             prompt=(
                 "Proceed according to your system instructions. "
                 "Output using same language as previous conversation. "
@@ -916,6 +940,15 @@ class LLMResultHandler:
         response = runner.get_final_llm_resp()
         if not runner.was_aborted() and (
             tool.delivery_failed or (response is not None and response.role == "err")
+            or (
+                record.status == GenerationTaskStatus.FAILED
+                and not tool.delivered
+            )
         ):
-            await self._send_fallback(record, reason="Agent 未能完成结果投递")
+            await self._send_fallback(
+                record,
+                reason="失败任务唤醒轮未调用发送工具"
+                if record.status == GenerationTaskStatus.FAILED
+                else "Agent 未能完成结果投递",
+            )
         return response
