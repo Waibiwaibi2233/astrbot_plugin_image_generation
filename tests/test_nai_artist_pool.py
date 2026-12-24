@@ -22,17 +22,20 @@ SPEC = importlib.util.spec_from_file_location("nai_artist_pool", ROOT / "core/sh
 pool = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(pool)
 REAL_LOAD_CATALOG = pool.load_catalog
+REAL_READ_CATALOG = pool._read_catalog
 
 def fixture_catalog():
-    groups = copy.deepcopy(REAL_LOAD_CATALOG())
+    groups = copy.deepcopy(REAL_READ_CATALOG()[0])
     for code, group in groups.items():
         group["tags"] = [f"artist:synthetic fixture {code} {i}" for i in range(60)]
     return groups
 
 def mock_catalog(test):
-    p = patch.object(pool, "load_catalog", side_effect=fixture_catalog)
-    p.start()
-    test.addCleanup(p.stop)
+    p = patch.object(pool, "_read_catalog", side_effect=lambda path=None: (fixture_catalog(), {}, 5) if path is None else REAL_READ_CATALOG(path))
+    # Existing tests call load_catalog() with the default path; the runtime loader calls _read_catalog() directly.
+    q = patch.object(pool, "load_catalog", side_effect=lambda path=None: fixture_catalog() if path is None else REAL_READ_CATALOG(path)[0])
+    p.start(); q.start()
+    test.addCleanup(p.stop); test.addCleanup(q.stop)
 
 
 class ArtistPoolTests(unittest.TestCase):
@@ -47,14 +50,15 @@ class ArtistPoolTests(unittest.TestCase):
         self.assertEqual(list(catalog), list("ABCDEFGHIJKLMNO"))
         self.assertEqual(pool.CATEGORY_IDS, tuple("ABCDEFGHIJKLMNO"))
         members = [t for g in catalog.values() for t in g["tags"]]
-        self.assertEqual(len(members), len(set(members)))
+        self.assertEqual(members, [])
+        self.assertEqual(REAL_READ_CATALOG()[1:], ({}, 5))
         self.assertTrue(all(len(group["tags"]) == len(set(group["tags"])) for group in catalog.values()))
 
     def test_empty_public_catalog_works_without_artists(self):
         groups = REAL_LOAD_CATALOG()
         for group in groups.values():
             group["tags"] = []
-        with patch.object(pool, "load_catalog", return_value=groups):
+        with patch.object(pool, "_read_catalog", return_value=(groups, {}, 5)):
             for categories in (None, ["M"], ["C", "E", "H"]):
                 plan = pool.make_artist_plan(categories=categories)
                 self.assertEqual(plan["candidates"], [])
@@ -228,7 +232,7 @@ class ArtistPoolTests(unittest.TestCase):
             "A动画赛璐璐", "B清新日系日常", "C清透唯美细线", "D柔和渐变与光泽",
             "E高精度商业游戏CG", "F动漫厚涂与绘画感", "G水彩淡彩与传统媒介",
             "H电影感与强光影", "I幻想与华丽设计", "J现代图形化与强配色",
-            "K漫画与清线同人", "L动漫半写实／2.5D", "M风格化3D／三渲二",
+            "K漫画与清线同人", "L动漫半写实／2.5D", "M风格化3D／精细动漫NPR／三渲二",
             "N精致角色立绘", "O环境概念艺术",
         ):
             self.assertIn(label, tools_source)
@@ -267,6 +271,245 @@ class ArtistPoolTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             pool.validate_artist_plan(plan)
 
+    def test_normalize_character_style(self):
+        style = pool.normalize_character_style({
+            "eyes": ["Round", "slender", 7, "round", "unrecognized"],
+            "face": " soft ", "presentation": ["gentle", "cute", "<not-a-label>"],
+            "extra": "unsupported",
+        })
+        self.assertEqual(style, {"eyes": ["round", "slender"], "face": ["soft"],
+                                 "presentation": ["cute", "gentle"]})
+        self.assertEqual(pool.normalize_character_style("cute"), {})
+        self.assertEqual(pool.normalize_character_style({"eyes": {}, "face": ["unknown"]}), {})
+
+    def test_facet_catalog_backward_compatibility(self):
+        catalog = {"version": 3, "categories": pool.load_catalog(),
+                   "character_facets": {"artist:irrelevant": {"eyes": ["round"]}}}
+        tag = catalog["categories"]["C"]["tags"][0]
+        catalog["character_facets"][tag] = {"eyes": ["Round", "natural", "invalid"], "face": [],
+                                             "confidence": "single_sample"}
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "catalog.json"
+            path.write_text(json.dumps(catalog))
+            groups, facets, version = pool._read_catalog(path)
+            self.assertEqual(version, 3)
+            self.assertEqual(facets, {tag: {"eyes": ["round", "natural"]}})
+            self.assertEqual(groups, pool.load_catalog(path))
+            catalog.pop("character_facets")
+            catalog["version"] = 2
+            path.write_text(json.dumps(catalog))
+            self.assertEqual(pool.load_character_facets(path), {})
+
+    def test_facet_soft_matching_and_cooldown(self):
+        groups = {c: {"label": c, "tags": []} for c in pool.CATEGORY_IDS}
+        tags = [f"artist:synthetic {i}" for i in range(40)]
+        groups["E"]["tags"] = tags
+        facets = {tag: {"eyes": ["round"], "face": ["soft"]} for tag in tags[:20]}
+        facets.update({tag: {"eyes": ["slender"]} for tag in tags[20:30]})
+        plan = self.plan(categories=["E"], catalog=groups, character_facets=facets,
+                         character_style={"eyes": ["round"], "face": ["soft"]},
+                         character_style_source="explicit")
+        chosen = {item["tag"] for item in plan["candidates"]}
+        self.assertEqual(len(chosen), 16)
+        self.assertGreaterEqual(len(chosen & set(tags[:20])), 12)
+        self.assertTrue(all("character_facets" in item for item in plan["candidates"]
+                            if item["tag"] in facets))
+        self.assertEqual(plan["character_style"], {"eyes": ["round"], "face": ["soft"]})
+        self.assertEqual(plan["character_style_source"], "explicit")
+        # Prefer fresh, even if all matches are recent; unknown/mismatched sample
+        # profiles are not hard excluded.
+        cooled = self.plan(categories=["E"], catalog=groups, character_facets=facets,
+                           character_style={"eyes": ["round"]}, recent=tags[:20])
+        self.assertFalse(set(tags[:20]) & {item["tag"] for item in cooled["candidates"]})
+        self.assertEqual(len(cooled["candidates"]), 16)
+        blocked = self.plan(categories=["E"], catalog=groups, character_facets=facets,
+                            character_style={"eyes": ["round"]}, count=0,
+                            explicit_prompt=tags[1])
+        self.assertEqual(blocked["candidates"], [])
+        self.assertEqual(blocked["explicit_artists"], [tags[1]])
+
+    def test_facet_partial_matching_and_randomness(self):
+        groups = {c: {"label": c, "tags": []} for c in pool.CATEGORY_IDS}
+        tags = [f"artist:synthetic {i}" for i in range(40)]
+        groups["C"]["tags"] = tags
+        facets = {tag: {"eyes": ["round", "natural"], "face": ["soft"]} for tag in tags[:20]}
+        facets.update({tag: {"eyes": ["round"]} for tag in tags[20:30]})
+        opts = dict(categories=["C"], catalog=groups, character_facets=facets,
+                    character_style={"eyes": ["round", "natural"], "face": ["soft"]},
+                    character_style_source="explicit")
+        a = pool.make_artist_plan(rng=random.Random(10), **opts)
+        b = pool.make_artist_plan(rng=random.Random(11), **opts)
+        self.assertGreaterEqual(sum(item["tag"] in tags[:20] for item in a["candidates"]), 12)
+        self.assertNotEqual(a["candidates"], b["candidates"])
+        self.assertEqual(pool._facet_score(tags[0], {"eyes": ["round", "natural"]}, facets), 1)
+
+    def test_preference_source_budget_and_random_broader_slots(self):
+        class NoShuffle:
+            def shuffle(self, tags):
+                pass
+
+        unrelated = [f"artist:unrelated {i}" for i in range(24)]
+        matching = [f"artist:matching {i}" for i in range(24)]
+        facets = {tag: {"eyes": ["round"]} for tag in matching}
+        for quota in (16, 12, 10, 2):
+            for source, expected in (("explicit", 3 * quota // 4), ("inferred", quota // 2)):
+                with self.subTest(quota=quota, source=source):
+                    deck = pool._rank_fresh_tags(unrelated + matching, quota,
+                                                {"eyes": ["round"]}, facets, NoShuffle(),
+                                                source=source)
+                    self.assertEqual(sum(tag in matching for tag in deck[:quota]), expected)
+            random_deck = pool._rank_fresh_tags(unrelated + matching, quota, {}, facets,
+                                               NoShuffle(), source="explicit")
+            self.assertEqual(random_deck, unrelated + matching)
+            # Matching artists remain eligible for every broader random slot.
+            all_matching = pool._rank_fresh_tags(matching[:quota], quota,
+                                                {"eyes": ["round"]}, facets, NoShuffle(),
+                                                source="inferred")
+            self.assertEqual(set(all_matching), set(matching[:quota]))
+
+    def test_preference_source_default_no_style_and_persisted_plans(self):
+        self.assertEqual(pool.normalize_character_style_source(" EXPLICIT "), "explicit")
+        for bad in ("mixed", None, "", True, {"source": "explicit"}, "other"):
+            self.assertEqual(pool.normalize_character_style_source(bad), "inferred")
+        inferred = self.plan(categories=["C"], character_style={"eyes": ["round"]})
+        self.assertEqual(inferred["character_style_source"], "inferred")
+        self.assertEqual(pool.validate_artist_plan(inferred), inferred)
+        legacy = dict(inferred)
+        legacy.pop("character_style_source")
+        self.assertEqual(pool.validate_artist_plan(legacy), legacy)
+        invalid = dict(inferred, character_style_source={"source": "explicit"})
+        self.assertEqual(pool.validate_artist_plan(invalid), inferred)
+        baseline = self.plan(categories=["C"])
+        self.assertEqual(self.plan(categories=["C"], character_style_source="explicit"), baseline)
+        self.assertNotIn("character_style_source", baseline)
+
+    def test_primary_category_quotas_and_invalid_fallback(self):
+        catalog = {c: {"label": c, "tags": [f"artist:sample {c}{i}" for i in range(40)]}
+                   for c in pool.CATEGORY_IDS}
+        for categories, primary, expected in [
+            (["C", "E"], "E", {"C": 8, "E": 16}),
+            (["C", "E", "F"], "E", {"C": 7, "E": 16, "F": 7}),
+        ]:
+            plan = self.plan(categories=categories, primary_category=primary, catalog=catalog)
+            self.assertEqual(plan["primary_category"], primary)
+            self.assertEqual({c: sum(x["category"] == c for x in plan["candidates"]) for c in categories},
+                             expected)
+            for invalid in (None, "D", 5, []):
+                self.assertEqual(self.plan(categories=categories, primary_category=invalid, catalog=catalog),
+                                 self.plan(categories=categories, catalog=catalog))
+        for categories, primary in [(["A"], "A"), (None, "A"), (["A", "A"], "A")]:
+            self.assertEqual(self.plan(categories=categories, primary_category=primary, catalog=catalog),
+                             self.plan(categories=categories, catalog=catalog))
+        self.assertEqual(pool.normalize_primary_category(" e ", ["C", "E"]), "E")
+
+    def test_main_pool_overlap_is_soft_and_never_duplicates(self):
+        class NoShuffle:
+            def shuffle(self, tags):
+                pass
+        groups = {c: {"label": c, "tags": []} for c in pool.CATEGORY_IDS}
+        shared = [f"artist:shared {i}" for i in range(12)]
+        main_only = [f"artist:main {i}" for i in range(32)]
+        aux_only = [f"artist:aux {i}" for i in range(32)]
+        groups["A"]["tags"] = main_only + shared
+        groups["B"]["tags"] = aux_only + shared
+        plan = pool.make_artist_plan(categories=["B", "A"], primary_category="A",
+                                     catalog=groups, rng=NoShuffle())
+        self.assertEqual(len(plan["candidates"]), 24)
+        expected = set(shared[:8])
+        self.assertEqual({x["tag"] for x in plan["candidates"] if x["tag"] in shared}, expected)
+        self.assertEqual(len({x["tag"] for x in plan["candidates"]}), 24)
+        self.assertEqual([x["matched_categories"] for x in plan["candidates"] if x["tag"] in shared],
+                         [["B", "A"]] * 8)
+        self.assertTrue(all(x["category"] == "A" for x in plan["candidates"] if x["tag"] in shared))
+        self.assertTrue(all("matched_categories" not in x for x in plan["candidates"] if x["tag"] not in shared))
+        with patch.object(pool, "_read_catalog", return_value=(groups, {}, 2)):
+            self.assertEqual(pool.validate_artist_plan(plan), plan)
+
+    def test_overlap_breaks_facet_ties_only_inside_preferred_slots(self):
+        class NoShuffle:
+            def shuffle(self, tags):
+                pass
+        broad = [f"artist:unrelated {i}" for i in range(24)]
+        stronger = [f"artist:both {i}" for i in range(16)]
+        overlap = [f"artist:both overlap {i}" for i in range(8)]
+        weaker_overlap = [f"artist:one overlap {i}" for i in range(12)]
+        facets = {t: {"eyes": ["round"], "face": ["soft"]} for t in stronger + overlap}
+        facets.update({t: {"eyes": ["round"]} for t in weaker_overlap})
+        pref = {"eyes": ["round"], "face": ["soft"]}
+        for source, slots in [("explicit", 12), ("inferred", 8)]:
+            ranked = pool._rank_fresh_tags(broad + weaker_overlap + stronger + overlap,
+                                          16, pref, facets, NoShuffle(), source=source,
+                                          overlaps=set(overlap + weaker_overlap))
+            self.assertEqual(ranked[:8], overlap)
+            self.assertEqual(ranked[8:slots], stronger[:slots-8])
+            self.assertEqual(ranked[slots:16], broad[:16-slots])
+            self.assertFalse(set(weaker_overlap) & set(ranked[:16]))
+
+    def test_primary_sparse_cooldown_and_count_zero(self):
+        groups = {c: {"label": c, "tags": []} for c in pool.CATEGORY_IDS}
+        recent = [f"artist:main old {i}" for i in range(5)]
+        groups["A"]["tags"] = ["artist:main fresh", *recent]
+        groups["B"]["tags"] = [f"artist:aux fresh {i}" for i in range(30)]
+        groups["C"]["tags"] = ["artist:unrelated"]
+        plan = self.plan(categories=["B", "A"], primary_category="A", catalog=groups, recent=recent)
+        self.assertEqual(len(plan["candidates"]), 24)
+        self.assertFalse(set(recent) & {x["tag"] for x in plan["candidates"]})
+        self.assertEqual(sum(x["category"] == "A" for x in plan["candidates"]), 1)
+        groups["B"]["tags"] = groups["B"]["tags"][:5]
+        sparse = self.plan(categories=["B", "A"], primary_category="A", catalog=groups, recent=recent)
+        self.assertEqual(len(sparse["candidates"]), 11)
+        self.assertEqual({x["category"] for x in sparse["candidates"]}, {"A", "B"})
+        zero = self.plan(categories=["B", "A"], primary_category="A", count=0,
+                         catalog=groups, explicit_prompt="artist:custom")
+        self.assertEqual(zero["explicit_artists"], ["artist:custom"])
+        self.assertEqual(zero["candidates"], [])
+        self.assertEqual(zero["primary_category"], "A")
+        self.assertIsNone(pool.validate_output_artists("forest, artist:custom", zero))
+
+    def test_primary_snapshot_recovery_and_validation(self):
+        tag = "artist:sample overlap"
+        groups = {c: {"label": c, "tags": []} for c in pool.CATEGORY_IDS}
+        groups["A"]["tags"] = [tag]
+        groups["B"]["tags"] = [tag]
+        with patch.object(pool, "_read_catalog", return_value=(groups, {}, 4)):
+            plan = self.plan(categories=["A", "B"], primary_category="A")
+            self.assertEqual(pool.validate_artist_plan(plan), plan)
+            invalid = dict(plan, primary_category="E")
+            repaired = pool.validate_artist_plan(invalid)
+            self.assertNotIn("primary_category", repaired)
+            self.assertNotIn("matched_categories", repaired["candidates"][0])
+            bad_overlap = dict(plan, candidates=[dict(plan["candidates"][0], matched_categories=["A", "C"])])
+            with self.assertRaises(ValueError):
+                pool.validate_artist_plan(bad_overlap)
+        groups["A"]["tags"] = []
+        groups["B"]["tags"] = []
+        groups["C"]["tags"] = [tag]
+        with patch.object(pool, "_read_catalog", return_value=(groups, {}, 5)):
+            self.assertEqual(pool.validate_artist_plan(plan), plan)
+            self.assertEqual(pool.validate_artist_plan(pool.validate_artist_plan(plan)), plan)
+
+    def test_current_membership_validation_and_legacy_plan_migration(self):
+        catalog = {c: {"label": c, "tags": []} for c in pool.CATEGORY_IDS}
+        tag = "artist:sample moved"
+        catalog["F"]["tags"] = [tag]
+        old = {"categories": [{"id": "E", "label": "E"}],
+               "candidates": [{"tag": tag, "category": "E"}],
+               "explicit_artists": [], "desired_count": 2}
+        with patch.object(pool, "_read_catalog", return_value=(catalog, {}, 3)):
+            self.assertEqual(pool.validate_artist_plan(old), old)
+            versioned = dict(old, catalog_version=2)
+            self.assertEqual(pool.validate_artist_plan(versioned), versioned)
+            self.assertEqual(pool.validate_artist_plan(pool.validate_artist_plan(versioned)), versioned)
+            self.assertIsNone(pool.validate_output_artists(f"landscape, {tag}", old))
+            with self.assertRaises(ValueError):
+                pool.validate_artist_plan(dict(old, catalog_version=3))
+            with self.assertRaises(ValueError):
+                pool.validate_artist_plan(dict(old, candidates=[{"tag": "artist:fake", "category": "E"}]))
+            with self.assertRaises(ValueError):
+                pool.validate_artist_plan(dict(old, candidates=[{"tag": tag, "category": "F"}]))
+            with self.assertRaises(ValueError):
+                pool.validate_artist_plan(dict(old, catalog_version=4))
+
     def test_runtime_replaces_only_artist_section(self):
         source = ("## 2. global rules\n### 8.2 bank\n" + pool.ARTIST_PLAN_MARKER
                   + "\n### 8.3 rules\nmax " + pool.ARTIST_LIMIT_MARKER + "\n## 15. schema")
@@ -284,15 +527,31 @@ class ArtistPoolTests(unittest.TestCase):
         tree = ast.parse(source.read_text())
         ns = {"Any": Any, "re": re, "normalize_categories": pool.normalize_categories,
               "normalize_count": pool.normalize_count,
+              "normalize_character_style": pool.normalize_character_style,
+              "normalize_character_style_source": pool.normalize_character_style_source,
+              "normalize_primary_category": pool.normalize_primary_category,
               "CHARACTER_REFERENCE_CAPTION": "character", "CHARACTER_REFERENCE_STRENGTH": 1.5}
         nodes = [n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.Assign))]
         exec(compile(ast.fix_missing_locations(ast.Module(body=[ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0), *nodes], type_ignores=[])),
                      str(source), "exec"), ns)
         plan = self.plan(categories=["E", "F"])
-        context = ns["build_nai_clean_context"](artist_categories=["E", "F"], artist_count=2, artist_plan=plan)
+        context = ns["build_nai_clean_context"](artist_categories=["E", "F"], artist_count=2,
+            artist_primary_category="F",
+            artist_character_style={"eyes": ["round"], "presentation": ["gentle"]},
+            artist_character_style_source="explicit", artist_plan=plan)
         refreshed = ns["add_reference_metadata"](context, generator=NS(), image_count=1, reference_mode="nai_precise")
         self.assertEqual(refreshed["artist_categories"], ["E", "F"])
+        self.assertEqual(refreshed["artist_primary_category"], "F")
+        self.assertNotIn("artist_primary_category",
+                         ns["build_nai_clean_context"](artist_categories=["E", "F"],
+                                                       artist_primary_category="A"))
         self.assertEqual(refreshed["artist_count"], 2)
+        self.assertEqual(refreshed["artist_character_style"], {"eyes": ["round"], "presentation": ["gentle"]})
+        self.assertEqual(refreshed["artist_character_style_source"], "explicit")
+        self.assertEqual(ns["build_nai_clean_context"](artist_character_style={"eyes": ["round"]})[
+            "artist_character_style_source"], "inferred")
+        self.assertNotIn("artist_character_style_source",
+                         ns["build_nai_clean_context"](artist_character_style_source="explicit"))
         self.assertEqual(refreshed["artist_plan"], plan)
         self.assertEqual(refreshed["references"][0]["caption"], "character")
 
@@ -300,7 +559,10 @@ class ArtistPoolTests(unittest.TestCase):
         source = (ROOT / "core/llm/tools.py").read_text()
         ast.parse(source)
         self.assertIn('artist_categories=kwargs.get("artist_categories") if _is_novelai else None', source)
+        self.assertIn('artist_primary_category=kwargs.get("artist_primary_category") if _is_novelai else None', source)
         self.assertIn('artist_count=kwargs.get("artist_count") if _is_novelai else None', source)
+        self.assertIn('artist_character_style=kwargs.get("artist_character_style") if _is_novelai else None', source)
+        self.assertIn('artist_character_style_source=kwargs.get("artist_character_style_source") if _is_novelai else None', source)
 
     def test_runtime_integration_has_stable_plan_and_validates_before_return(self):
         executor = (ROOT / "core/generation/executor.py").read_text()
@@ -374,7 +636,7 @@ class CleanerRequestTests(unittest.IsolatedAsyncioTestCase):
             calls.append(body)
             return self.response("anime scenery, window light, watercolor (medium)"), None, 0.1
         cleaner._post_chat = mock
-        with patch.object(pool, "load_catalog", return_value=empty):
+        with patch.object(pool, "_read_catalog", return_value=(empty, {}, 5)):
             plan = pool.make_artist_plan(categories=["M", "G"])
             result = await cleaner.clean("scenery", artist_plan=plan)
         self.assertTrue(result.ok)

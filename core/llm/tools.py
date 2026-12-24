@@ -69,7 +69,7 @@ from ..shared.logging import (
     safe_log_text,
 )
 from ..shared.nai_reference import normalize_outfit_strength
-from ..shared.nai_artist_pool import CATEGORY_IDS, MAX_ARTISTS, MAX_CATEGORIES
+from ..shared.nai_artist_pool import CATEGORY_IDS, MAX_ARTISTS, MAX_CATEGORIES, CHARACTER_FACETS
 from ..shared.nai_clean_context import (
     add_reference_metadata,
     build_nai_clean_context,
@@ -671,17 +671,67 @@ class ImageGenerationTool(FunctionTool[AstrAgentContext]):
                     "type": "array",
                     "description": (
                         "仅 NovelAI。按实际视觉需要自主选择最适配的 1～3 个候选美术类别，"
-                        "可以跨类别搭配，插件会随机抽取候选画师。"
+                        "可以跨类别搭配，插件会随机抽取候选画师；如确有主画风，可另填 artist_primary_category。"
                         "A动画赛璐璐、B清新日系日常、C清透唯美细线、D柔和渐变与光泽、"
                         "E高精度商业游戏CG、F动漫厚涂与绘画感、G水彩淡彩与传统媒介、"
                         "H电影感与强光影、I幻想与华丽设计、J现代图形化与强配色、"
-                        "K漫画与清线同人、L动漫半写实／2.5D、M风格化3D／三渲二、"
+                        "K漫画与清线同人、L动漫半写实／2.5D、M风格化3D／精细动漫NPR／三渲二（动漫游戏渲染、三维体积、分材质高光）、"
                         "N精致角色立绘、O环境概念艺术。"
                         "不要依据类别规模决定画风。省略时插件提供跨类别候选。"
                         "用户明确指定的画师用 artist:原名 写入 prompt。"
                     ),
                     "items": {"type": "string", "enum": list(CATEGORY_IDS)},
                     "maxItems": MAX_CATEGORIES,
+                },
+                "artist_primary_category": {
+                    "type": "string",
+                    "enum": list(CATEGORY_IDS),
+                    "description": (
+                        "仅 NovelAI。可选的主画风类别，必须是 artist_categories 已选的 2～3 个类别之一。"
+                        "仅当画面具有清晰主导艺术方向时选定一个，其余已选类别作为兼容辅助。"
+                        "只有一个类别、无明确主画风或多个风格同等重要时省略。不必选择辅助类别凑数。"
+                    ),
+                },
+                "artist_character_style": {
+                    "type": "object",
+                    "description": (
+                        "仅 NovelAI。独立于 artist_categories 的可选人物视觉风格偏好，"
+                        "仅用于候选画师软排序，不是对人物外貌的强制改写。"
+                        "用户明确提出或画面确有需求时选择相应维度，未指定且不需要时省略；"
+                        "场景、物品、纹身、纯背景等不需要人物特征时省略。"
+                        "各维度可多选、不必填全；不得猜测或修改角色年龄、身份、锁定特征。"
+                        "如果选择了人物风格维度，还应按实际来源填写 artist_character_style_source。"
+                    ),
+                    "properties": {
+                        "eyes": {
+                            "type": "array",
+                            "description": "眼形：round圆润，natural自然，slender修长。",
+                            "items": {"type": "string", "enum": list(CHARACTER_FACETS["eyes"])},
+                        },
+                        "face": {
+                            "type": "array",
+                            "description": "脸部轮廓：round圆润，soft柔和，defined棱角较明确。",
+                            "items": {"type": "string", "enum": list(CHARACTER_FACETS["face"])},
+                        },
+                        "presentation": {
+                            "type": "array",
+                            "description": (
+                                "视觉气质：cute可爱、gentle温柔、cool清冷、elegant优雅、"
+                                "cartoon卡通化、neutral中性自然。气质不等同于真实年龄。"
+                            ),
+                            "items": {"type": "string", "enum": list(CHARACTER_FACETS["presentation"])},
+                        },
+                    },
+                    "additionalProperties": False,
+                },
+                "artist_character_style_source": {
+                    "type": "string",
+                    "enum": ["explicit", "inferred"],
+                    "description": (
+                        "仅 NovelAI。人物视觉偏好的来源：只有所有已选维度均由用户直接明确指定，才填 explicit；"
+                        "自行推断、混合明确与推断、或者不确定来源，一律填 inferred。"
+                        "未选 artist_character_style 时省略；缺省按 inferred。"
+                    ),
                 },
                 "artist_count": {
                     "type": "integer",
@@ -1073,7 +1123,10 @@ class ImageGenerationTool(FunctionTool[AstrAgentContext]):
             ),
             sources=prompt_sources,
             artist_categories=kwargs.get("artist_categories") if _is_novelai else None,
+            artist_primary_category=kwargs.get("artist_primary_category") if _is_novelai else None,
             artist_count=kwargs.get("artist_count") if _is_novelai else None,
+            artist_character_style=kwargs.get("artist_character_style") if _is_novelai else None,
+            artist_character_style_source=kwargs.get("artist_character_style_source") if _is_novelai else None,
         )
 
         return await _start_generation_task(

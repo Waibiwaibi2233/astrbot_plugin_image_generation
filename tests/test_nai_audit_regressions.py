@@ -2250,6 +2250,10 @@ class NaiCanvasPolicyTests(unittest.IsolatedAsyncioTestCase):
         model: str | None = None,
         global_model: str = "novelai/nai-diffusion-5-full",
         session_model: str | None = None,
+        artist_character_style: Any = None,
+        artist_character_style_source: Any = None,
+        artist_categories: Any = None,
+        artist_primary_category: Any = None,
     ) -> tuple[Any, dict[str, Any]]:
         from astrbot_plugin_image_generation.core.llm import tools as llm_tools
 
@@ -2295,8 +2299,50 @@ class NaiCanvasPolicyTests(unittest.IsolatedAsyncioTestCase):
                 aspect_ratio=aspect_ratio,
                 resolution=resolution,
                 model=model,
+                artist_character_style=artist_character_style,
+                artist_character_style_source=artist_character_style_source,
+                artist_categories=artist_categories,
+                artist_primary_category=artist_primary_category,
             )
         return result, captured
+
+    async def test_artist_character_style_only_on_resolved_nai(self):
+        style = {"eyes": ["round", "invalid"], "face": "soft", "presentation": ["gentle"]}
+        result, captured = await self._call_tool(
+            message="画一张动漫肖像", prompt="圆润眼形，柔和脸部轮廓",
+            artist_character_style=style, artist_character_style_source="explicit",
+        )
+        self.assertEqual(result, "captured")
+        self.assertEqual(captured["nai_clean_context"]["artist_character_style"],
+                         {"eyes": ["round"], "face": ["soft"], "presentation": ["gentle"]})
+        self.assertEqual(captured["nai_clean_context"]["artist_character_style_source"], "explicit")
+        result, captured = await self._call_tool(
+            message="画一张动漫肖像", prompt="圆润眼形，柔和脸部轮廓",
+            artist_character_style=style, artist_character_style_source="invalid",
+        )
+        self.assertEqual(result, "captured")
+        self.assertEqual(captured["nai_clean_context"]["artist_character_style_source"], "inferred")
+        result, captured = await self._call_tool(
+            message="画一张动漫肖像", prompt="圆润眼形，柔和脸部轮廓",
+            artist_character_style=style, artist_character_style_source="explicit",
+            model="openai/gpt-image",
+        )
+        self.assertEqual(result, "captured")
+        self.assertNotIn("artist_character_style", captured["nai_clean_context"])
+        self.assertNotIn("artist_character_style_source", captured["nai_clean_context"])
+
+    async def test_artist_primary_category_only_on_resolved_nai(self):
+        for model, primary, expected in (
+            (None, "E", "E"), (None, "A", None),
+            ("openai/gpt-image", "E", None),
+        ):
+            with self.subTest(model=model, primary=primary):
+                result, captured = await self._call_tool(
+                    message="画一张动漫肖像", prompt="商业 CG 风格肖像",
+                    model=model, artist_categories=["C", "E"], artist_primary_category=primary,
+                )
+                self.assertEqual(result, "captured")
+                self.assertEqual(captured["nai_clean_context"].get("artist_primary_category"), expected)
 
     async def test_01_user_explicit_landscape_falls_back_horizontal(self):
         result, captured = await self._call_tool(

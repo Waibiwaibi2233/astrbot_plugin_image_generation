@@ -9,7 +9,10 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from .nai_artist_pool import normalize_categories, normalize_count
+from .nai_artist_pool import (
+    normalize_categories, normalize_count, normalize_character_style,
+    normalize_character_style_source, normalize_primary_category,
+)
 from .nai_reference import (
     CHARACTER_REFERENCE_CAPTION,
     CHARACTER_REFERENCE_STRENGTH,
@@ -280,7 +283,10 @@ def build_nai_clean_context(
     references: Any = None,
     sources: Any = None,
     artist_categories: Any = None,
+    artist_primary_category: Any = None,
     artist_count: Any = None,
+    artist_character_style: Any = None,
+    artist_character_style_source: Any = None,
     artist_plan: Any = None,
 ) -> dict[str, Any]:
     """Normalize optional cleaner fields; omit missing/empty/unsupported data."""
@@ -307,9 +313,16 @@ def build_nai_clean_context(
     categories = normalize_categories(artist_categories)
     if categories:
         context["artist_categories"] = categories
+    primary = normalize_primary_category(artist_primary_category, categories)
+    if primary:
+        context["artist_primary_category"] = primary
     count = normalize_count(artist_count)
     if count is not None:
         context["artist_count"] = count
+    character_style = normalize_character_style(artist_character_style)
+    if character_style:
+        context["artist_character_style"] = character_style
+        context["artist_character_style_source"] = normalize_character_style_source(artist_character_style_source)
     if isinstance(artist_plan, dict):
         # Only reused from durable task state. Validated before model invocation.
         context["artist_plan"] = dict(artist_plan)
@@ -353,7 +366,10 @@ def add_reference_metadata(
         references=updated.get("references"),
         sources=updated.get("sources"),
         artist_categories=updated.get("artist_categories"),
+        artist_primary_category=updated.get("artist_primary_category"),
         artist_count=updated.get("artist_count"),
+        artist_character_style=updated.get("artist_character_style"),
+        artist_character_style_source=updated.get("artist_character_style_source"),
         artist_plan=updated.get("artist_plan"),
     )
 

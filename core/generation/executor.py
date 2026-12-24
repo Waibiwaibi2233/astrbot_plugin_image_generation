@@ -559,7 +559,10 @@ class GenerationExecutor:
                         else:
                             artist_plan = make_artist_plan(
                                 categories=clean_context.get("artist_categories"),
+                                primary_category=clean_context.get("artist_primary_category"),
                                 count=clean_context.get("artist_count"),
+                                character_style=clean_context.get("artist_character_style"),
+                                character_style_source=clean_context.get("artist_character_style_source"),
                                 recent=recent_artists(self.task_manager, record),
                                 explicit_prompt=prompt,
                             )
