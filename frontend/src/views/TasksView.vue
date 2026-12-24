@@ -230,6 +230,26 @@
               <div class="detail-note">{{ t("detail.cleanedPromptEmpty", "未清洗或已回退原文") }}</div>
             </div>
 
+          <div v-if="detail.nai_clean_status" class="prompt-block">
+            <div class="prompt-label">{{ t("detail.naiNegativePrompt", "NAI 最终负向提示词") }}</div>
+            <div v-if="negativePromptText" class="prompt-text">{{ negativeExpanded ? negativePromptText : negativePromptPreview }}</div>
+            <div v-else class="detail-note">{{ t("detail.naiNegativeEmpty", "未保存或为空") }}</div>
+            <v-btn v-if="hasMoreNegative" variant="text" size="x-small" color="primary"
+              class="px-0 mt-1" @click="negativeExpanded = !negativeExpanded">
+              {{ negativeExpanded ? t("detail.collapsePrompt", "收起提示词") : t("detail.expandPrompt", "展开完整提示词") }}
+            </v-btn>
+          </div>
+          <div v-if="detail.nai_sampling" class="prompt-block">
+            <div class="prompt-label">{{ t("detail.naiSampling", "NAI 已记录的请求参数") }}</div>
+            <div class="prompt-text">Steps {{ detail.nai_sampling.steps }} · CFG {{ detail.nai_sampling.scale }} · {{ detail.nai_sampling.sampler }} · {{ detail.nai_sampling.noise_schedule }}</div>
+          </div>
+          <div v-if="detail.nai_artist_summary" class="prompt-block">
+            <div class="prompt-label">{{ t("detail.naiArtistPlan", "NAI 画师选择") }}</div>
+            <div class="prompt-text">{{ detail.nai_artist_summary.selection_mode === "disabled" ? t("detail.naiNoNewArtists", "不新增画师") : detail.nai_artist_summary.selection_mode === "fallback" ? t("detail.naiPoolFallback", "全库回退（未提交有效类别）") : (detail.nai_artist_summary.categories.map(g => g.id).join(" / ") || "—") }} · {{ t("detail.naiPrimary", "主类") }} {{ detail.nai_artist_summary.primary_category || "—" }} · {{ t("detail.naiCandidates", "候选") }} {{ detail.nai_artist_summary.candidate_count }}</div>
+            <div class="detail-note">{{ t("detail.naiCharacterStyle", "人物视觉偏好") }}：{{ Object.entries(detail.nai_artist_summary.character_style || {}).map(([key, values]) => key + ": " + values.join(" / ")).join(" · ") || t("detail.naiCharacterNone", "无有效偏好") }}<span v-if="detail.nai_artist_summary.character_style_source"> ({{ detail.nai_artist_summary.character_style_source }})</span></div>
+            <div class="detail-note">{{ t("detail.naiSelected", "最终画师") }}：{{ detail.nai_artist_summary.selected_artists.join(", ") || "—" }}</div>
+          </div>
+
           <v-progress-linear
             v-if="detail.active"
             :model-value="detail.progress_percent || 0"
@@ -347,7 +367,7 @@
                   </span>
                 </div>
                 <div class="result-cell__bar">
-                  <span class="detail-note">#{{ image.index }}</span>
+                  <span class="detail-note">#{{ image.index }}<span v-if="image.nai_seed !== undefined" class="mono"> · Seed {{ image.nai_seed }}</span></span>
                   <v-btn
                     icon="$download"
                     size="x-small"
@@ -491,6 +511,7 @@ const selectedId = ref("");
 const detail = ref(null);
 const promptExpanded = ref(false);
 const cleanedExpanded = ref(false);
+const negativeExpanded = ref(false);
 const errorExpanded = ref(false);
 const itemExpanded = reactive({});
 const lightbox = reactive({
@@ -579,6 +600,14 @@ const hasMoreCleaned = computed(
   () => cleanedPromptText.value.length > PROMPT_PREVIEW_CHARS,
 );
 
+const negativePromptText = computed(() => String(detail.value?.cleaned_negative_prompt || "").trim());
+const negativePromptPreview = computed(() =>
+  negativePromptText.value.length > PROMPT_PREVIEW_CHARS
+    ? `${negativePromptText.value.slice(0, PROMPT_PREVIEW_CHARS)}…`
+    : negativePromptText.value,
+);
+const hasMoreNegative = computed(() => negativePromptText.value.length > PROMPT_PREVIEW_CHARS);
+
 const previewSrc = (taskId, index) =>
   cache[previewKey(taskId, index)]?.data_url || "";
 
@@ -662,6 +691,7 @@ async function selectTask(taskId, { silent = false } = {}) {
   if (taskId !== selectedId.value) {
     promptExpanded.value = false;
     cleanedExpanded.value = false;
+    negativeExpanded.value = false;
     errorExpanded.value = false;
     for (const key of Object.keys(itemExpanded)) {
       delete itemExpanded[key];

@@ -125,26 +125,31 @@ async def _start_generation_task(
     presets: list[str] | None = None,
     personas: list[str] | None = None,
     image_count: int = 1,
-    model: str | None = None,
+    bound_model_key: str,
+    bound_adapter_type: AdapterType | None = None,
     reference_mode: str = "auto",
     outfit_reference_images: Any = None,
     outfit_reference_strength: float = 1.0,
     outfit_reference_from_context: bool = False,
     nai_clean_context: dict[str, Any] | None = None,
 ) -> ToolExecResult:
-    """Validate request, collect references, and schedule image generation."""
+    """Validate and schedule using the server-bound model snapshot, never LLM arguments."""
+    if not bound_model_key:
+        return "❌ 当前会话尚未配置生图模型，请使用 /生图模型 查看。"
     try:
         generator, model_key = plugin.prepare_generation_model(
-            event.unified_msg_origin, requested_model=model
+            event.unified_msg_origin, requested_model=bound_model_key, server_bound=True
         )
     except GenerationTaskCreationError as exc:
         if exc.code == "model_not_found":
-            return f"❌ {exc.message}。请用 list_image_models 查询可用模型。"
+            return f"❌ {exc.message}。请使用 /生图模型 查看或切换。"
         return f"❌ {exc.message}"
 
     adapter_type = getattr(
         getattr(generator, "adapter_config", None), "type", None
     )
+    if model_key != bound_model_key or (bound_adapter_type is not None and adapter_type != bound_adapter_type):
+        return "❌ 当前生图模型配置已变化，请重新发起生图。"
     normalized_resolution, resolution_error = normalize_requested_resolution(
         resolution, adapter_type
     )
@@ -367,7 +372,9 @@ async def _start_generation_task(
             gif_requested=gif_requested,
             model=model_key,
             reference_mode=reference_mode,
-            requested_model=model,
+            requested_model=bound_model_key,
+            server_bound_model=True,
+            server_bound_adapter_type=bound_adapter_type,
             outfit_reference_count=outfit_reference_count,
             outfit_reference_strength=outfit_strength,
             nai_clean_context=nai_clean_context or None,
@@ -588,7 +595,15 @@ class ImageGenerationTool(FunctionTool[AstrAgentContext]):
 
     name: str = "generate_image"
     description: str = (
-        "使用生图模型生成或修改图片；支持普通生图、多预设、自拍、人像、头像和多个人设照片。"
+        "使用当前会话已生效的生图模型生成或修改图片；支持普通生图、多预设、自拍、人像、头像和多个人设照片。"
+        "生图模型只能由用户通过 /生图模型 指令或受信任的管理入口切换。不得自行换模型；"
+        "用户要求换模型时，先请用户执行 /生图模型 切换，不用自然语言代替该指令。"
+        "【仅 NovelAI】每次生图先自主决定美术方向并填写 artist_categories（1～3个类别代码）；"
+        "即使用户只给简单主题或没有指定画风，也应主动选择，不把全库回退当常规。"
+        "人物图另行评估并填写 artist_character_style 与来源 artist_character_style_source，"
+        "明确人物视觉要求优先匹配；没有直接要求时，只要对画面有帮助即可自主推断，"
+        "各维度独立于美术类别，不占1～3类名额，不要求填全，且不得改动角色设定。"
+        "无人物或偏好不适用时填空对象 {}，对应来源 inferred；当前会话非 NovelAI 时不填写这些字段。"
         "每次调用必须先填 subject 声明画面主角：画机器人本人、或用户只说“拍张照/来张自拍/画个人像”"
         "没指定对象时填 self；用户要别的角色或别的人时填 other，并把该角色的外貌、名字写进 prompt，"
         "此时 persona 必须留空；只画风景、物品、场景时填 none。"
@@ -607,10 +622,6 @@ class ImageGenerationTool(FunctionTool[AstrAgentContext]):
                 "prompt": {
                     "type": "string",
                     "description": "生图时使用的额外提示词。仅在用户明确要求 GIF 动图时，在提示词末尾加空格和 gif。设置 preset 或 persona 时可留空。",
-                },
-                "model": {
-                    "type": "string",
-                    "description": "可选。为本次任务指定生图模型，填写 list_image_models 返回的完整“供应商/模型”标识。省略时使用当前会话模型。",
                 },
                 "preset": {
                     "type": "string",
@@ -670,14 +681,17 @@ class ImageGenerationTool(FunctionTool[AstrAgentContext]):
                 "artist_categories": {
                     "type": "array",
                     "description": (
-                        "仅 NovelAI。按实际视觉需要自主选择最适配的 1～3 个候选美术类别，"
+                        "仅 NovelAI。常规应主动填写 1～3 个最适配的美术类别代码，即使用户未指定风格也自主决定。"
+                        "不要输出全部类别，不因分不清就省略。类别与独立的人物视觉偏好分别选择。"
                         "可以跨类别搭配，插件会随机抽取候选画师；如确有主画风，可另填 artist_primary_category。"
                         "A动画赛璐璐、B清新日系日常、C清透唯美细线、D柔和渐变与光泽、"
                         "E高精度商业游戏CG、F动漫厚涂与绘画感、G水彩淡彩与传统媒介、"
                         "H电影感与强光影、I幻想与华丽设计、J现代图形化与强配色、"
                         "K漫画与清线同人、L动漫半写实／2.5D、M风格化3D／精细动漫NPR／三渲二（动漫游戏渲染、三维体积、分材质高光）、"
                         "N精致角色立绘、O环境概念艺术。"
-                        "不要依据类别规模决定画风。省略时插件提供跨类别候选。"
+                        "精细动漫三维游戏渲染、NPR／三渲二优先考虑 M 类；普通二维商业游戏 CG 属于 E 等适配方向。多类别中若明确以三维渲染为主，可选 M 为主类，辅助类别按实际媒介相容性决定。"
+                        "不要依据类别规模决定画风。仅在用户明确不要新增画师时可填空数组；非 NovelAI 会话省略。"
+                        "旧入口未提供类别时全库抽样只是兼容兜底，不是推荐流程。"
                         "用户明确指定的画师用 artist:原名 写入 prompt。"
                     ),
                     "items": {"type": "string", "enum": list(CATEGORY_IDS)},
@@ -695,10 +709,11 @@ class ImageGenerationTool(FunctionTool[AstrAgentContext]):
                 "artist_character_style": {
                     "type": "object",
                     "description": (
-                        "仅 NovelAI。独立于 artist_categories 的可选人物视觉风格偏好，"
-                        "仅用于候选画师软排序，不是对人物外貌的强制改写。"
-                        "用户明确提出或画面确有需求时选择相应维度，未指定且不需要时省略；"
-                        "场景、物品、纹身、纯背景等不需要人物特征时省略。"
+                        "仅 NovelAI。独立于 artist_categories 的人物视觉风格偏好，不占美术类别名额。"
+                        "有人物时主动判断哪些维度适合本次设计；用户直接提出人物视觉要求时优先匹配对应维度。"
+                        "无明确要求时可根据角色设定、美术方向和画面情绪自主推断确实有用的维度；"
+                        "偏好只用于画师软排序，不是对人物外貌的强制改写。"
+                        "无人物或没有适用维度时填 {}，不能为了填参数强行猜测。"
                         "各维度可多选、不必填全；不得猜测或修改角色年龄、身份、锁定特征。"
                         "如果选择了人物风格维度，还应按实际来源填写 artist_character_style_source。"
                     ),
@@ -730,7 +745,7 @@ class ImageGenerationTool(FunctionTool[AstrAgentContext]):
                     "description": (
                         "仅 NovelAI。人物视觉偏好的来源：只有所有已选维度均由用户直接明确指定，才填 explicit；"
                         "自行推断、混合明确与推断、或者不确定来源，一律填 inferred。"
-                        "未选 artist_character_style 时省略；缺省按 inferred。"
+                        "若 artist_character_style 为空对象，填 inferred（插件不记录空偏好）；兼容旧入口时缺省按 inferred。"
                     ),
                 },
                 "artist_count": {
@@ -806,7 +821,7 @@ class ImageGenerationTool(FunctionTool[AstrAgentContext]):
                 },
                 "style": {
                     "type": "string",
-                    "description": "普通新图选择一个库内画风。用户点名库内画风时填对应档；未点名时按画面重点自行判断，需要照片级实拍质感时可填「写实照片」。「半写实」填「半写实插画」。库外画风如水彩时省略本字段，由 prompt 描述；Q 版表情包与保留底图画风的编辑沿用原流程。插件按所选档位追加对应画面描述，prompt 无需复述画风库。NovelAI 的 ACG 系统提示词会把人像实拍要求转成动漫表现，半写实/2.5D 可保留动漫画风。",
+                    "description": "旧画风预设。非 NovelAI：普通新图沿用原来从库内画风自主选择的规则；用户点名库内画风时填对应档，需要照片级实拍质感时可填「写实照片」，「半写实」填「半写实插画」；库外画风如水彩时省略并由 prompt 描述。Q 版表情包及保留底图画风的编辑沿用原流程。NovelAI：用 artist_categories 主动选择美术方向；只有用户明确点名对应旧预设时才填 style，未指定则省略，避免额外套入不必要的固定画风。NAI 会将真人实拍转换成 ACG 表现。",
                     "enum": ["柔和 2.5D", "水光质感", "手绘厚涂", "半写实插画", "写实照片"],
                 },
             },
@@ -831,22 +846,20 @@ class ImageGenerationTool(FunctionTool[AstrAgentContext]):
 
         probe_event = extract_event(context)
         _umo = getattr(probe_event, "unified_msg_origin", None)
-        _requested_model = str(kwargs.get("model") or "").strip() or None
-        _model_setting = ""
-        _resolved_adapter_type = None
+        if kwargs.get("model"):
+            # Old or injected tool calls may still contain this retired field.
+            # Never route it to model resolution, log only the fact of omission.
+            logger.warning(f"{LOG} 已忽略 LLM 的旧 model 覆盖参数；使用当前会话模型")
+        if not probe_event or not _umo:
+            return "❌ 缺少当前会话，无法确定生图模型。"
         try:
-            try:
-                _model_setting, _resolved_cfg = plugin.resolve_session_model(
-                    _umo, explicit_model=_requested_model
-                )
-            except TypeError:
-                # Compatibility with small test doubles / older wrappers that
-                # only accept the session argument.
-                _model_setting, _resolved_cfg = plugin.resolve_session_model(_umo)
+            _model_setting, _resolved_cfg = plugin.resolve_session_model(_umo)
             _model_setting = str(_model_setting or "")
             _resolved_adapter_type = getattr(_resolved_cfg, "type", None)
         except Exception:
-            _model_setting = ""
+            return "❌ 当前会话生图模型解析失败，请检查模型配置。"
+        if not _model_setting:
+            return "❌ 当前会话尚未配置生图模型，请使用 /生图模型 查看。"
         _model_setting_lower = _model_setting.lower()
         _is_novelai = _resolved_adapter_type == AdapterType.NOVELAI or (
             _resolved_adapter_type is None
@@ -1024,7 +1037,7 @@ class ImageGenerationTool(FunctionTool[AstrAgentContext]):
             prompt += "【手部兜底】不补画被遮挡的手。【腿部兜底】不新增腿。"
 
         # 旧模型画幅不可控，用软提示给方向；2.6 由尺寸参数控制，不重复。
-        # _is_novelai 已按本次实际生效的适配器（显式模型 > 会话覆盖 > 全局默认）判定。
+        # The server-bound session model controls NAI-specific prompt and canvas handling.
         if not _is_novelai and "2.6" not in _model_setting:
             if any(k in prompt for k in ("横躺", "趴", "侧卧", "侧躺")):
                 prompt += "  构图：横向展开。"
@@ -1149,7 +1162,8 @@ class ImageGenerationTool(FunctionTool[AstrAgentContext]):
             personas=matched_personas,
             image_count=kwargs.get("image_count")
             or plugin.config_manager.default_image_count,
-            model=kwargs.get("model"),
+            bound_model_key=_model_setting,
+            bound_adapter_type=_resolved_adapter_type,
             reference_mode=str(kwargs.get("reference_mode") or "auto"),
             outfit_reference_images=kwargs.get("outfit_reference_images"),
             outfit_reference_strength=kwargs.get("outfit_reference_strength", 1.0),
@@ -1165,7 +1179,7 @@ class ImageModelListTool(FunctionTool[AstrAgentContext]):
     name: str = "list_image_models"
     description: str = (
         "查看可用的生图模型、当前会话使用的模型和全局默认模型。"
-        "列表里的完整模型标识可用于 generate_image 的 model 参数。"
+        "这是只读查询工具；用户可使用 /生图模型 指令切换当前会话模型。generate_image 不支持模型覆盖。"
     )
     parameters: dict = Field(
         default_factory=lambda: {"type": "object", "properties": {}, "required": []}

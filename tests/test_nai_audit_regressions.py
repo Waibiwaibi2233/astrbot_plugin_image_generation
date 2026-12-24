@@ -676,8 +676,14 @@ class AdapterPayloadTests(unittest.TestCase):
         class Response:
             status = 200
 
-            async def read(self):
-                return png
+            @property
+            def content(self):
+                return self
+
+            async def iter_chunked(self, size):
+                yield png[:size]
+                if len(png) > size:
+                    yield png[size:]
 
         class PostContext:
             async def __aenter__(self):
@@ -1084,6 +1090,9 @@ class ExecutorCleanerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(called[0]["args"][0], "raw GPT Image prompt")
         self.assertEqual(record.nai_clean_status, "disabled")
         self.assertTrue(record.nai_generation_attempted)
+        self.assertEqual(record.cleaned_negative_prompt, "raw provider negative")
+        self.assertEqual(record.nai_cleaner_meta["sampling"]["steps"], 28)
+        self.assertEqual(record.nai_cleaner_meta["sampling"]["scale"], 6.0)
 
     async def test_resumed_cleaned_task_skips_second_clean(self):
         class Cleaner:
@@ -1106,6 +1115,8 @@ class ExecutorCleanerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(args[0], "saved clean positive")
         self.assertEqual(kwargs["negative_prompt"], "saved clean negative")
         self.assertTrue(record.nai_generation_attempted)
+        self.assertEqual(record.cleaned_negative_prompt, "saved clean negative")
+        self.assertEqual(record.nai_cleaner_meta["sampling"]["scale"], 6.0)
 
     async def test_cleaning_state_is_rejected(self):
         class Cleaner:
@@ -1429,10 +1440,10 @@ class ContextAndEntryTests(unittest.TestCase):
         self.assertNotIn(
             "只有在用户明确要求、或参考图确实是这种画风时才选", prompt
         )
-        self.assertIn("可选画师库按视觉风格分为 A～O 共 15 类", prompt)
+        self.assertIn("A～O 共15类", prompt)
         self.assertIn("{{NAI_ARTIST_PLAN_RULES}}", prompt)
         self.assertIn("{{NAI_MAX_ARTISTS}}", prompt)
-        self.assertIn("画师来源遵守第 8.2 节", prompt)
+        self.assertIn("上游负责类别选择，程序已经抽取本次候选", prompt)
         self.assertNotIn("所有画师类别 A～J", prompt)
         self.assertNotIn("非严谨二维动画，但仍在漫画风内", prompt)
         self.assertNotIn("0～3 位候选", prompt)
@@ -1442,7 +1453,7 @@ class ContextAndEntryTests(unittest.TestCase):
         from astrbot_plugin_image_generation.core.shared.nai_artist_pool import load_catalog, render_candidate_prompt
         catalog = load_catalog()
         self.assertEqual(set(catalog), set("ABCDEFGHIJKLMNO"))
-        self.assertIn("所有画师类别 A～O 地位平等", render_candidate_prompt(prompt))
+        self.assertIn("artist_plan 是上游和程序已完成的本次候选计划", render_candidate_prompt(prompt))
 
     def test_prompt_open_acg_style_autonomy_without_fixed_default(self):
         prompt = (
@@ -1455,16 +1466,16 @@ class ContextAndEntryTests(unittest.TestCase):
             "本引擎专门生成高完成度的 Anime / ACG 艺术作品。所有输出必须具有明确的动漫艺术特征。",
             "用户明确指定画风时，在 ACG 范围内尊重其要求；未指定时，根据主题、角色、环境、叙事、构图、光影、材质及情绪自主选择最合适的艺术表现形式。",
             "各方向均可自主选择，不设固定优先级。允许融合兼容的艺术手法。纯文生图、精准参考与图生图均适用相同的画风选择原则。",
-            "Strong 级润色应根据主题与场景充分发挥所选艺术方向在构图、光照、材质、线条和色彩上的表现力。",
-            "根据参考图的实际用途，区分角色身份、风格、服装、姿势及构图等不同约束。",
-            "根据用户需求及参考图的实际用途保留对应特征。明确的风格参考应保留其艺术特征；其他未被锁定的视觉内容由模型自主设计。",
-            "根据第 2 节的全局画风原则，第 6 节的参考图用途及当前画面的视觉需求，先确定主导艺术方向，再从画师库选择与之兼容的画师。画师标签应服务于画面设计，而不是主导或限制用户的创作意图。",
+            "固定执行 Strong 级美术润色",
+            "按参考图的实际分工保留相关特征，未锁定的视觉内容由模型自主设计。",
+            "- Style：借鉴目标艺术风格，不复制参考图的主体与场景。",
+            "本节只负责在这些候选内按实际画面需要选择画师及权重。画师服务于创作意图，而非替代美术设计。",
             "画风相关的负面提示词应根据第 2 节的全局约束和本次实际选定的艺术方向动态生成，排斥与目标画风不相容或会造成视觉缺陷的表现。",
             "根据实际失败风险选择 photorealistic, realistic photography, live action, realistic human face, realistic skin pores, plastic skin, wax figure, uncanny face 等针对性描述。",
             "当目标画风需要避免不必要的三维渲染倾向时，可以针对性使用 3d render、cgi 等负面标签。CG、厚涂、平涂、渐变、环境遮蔽、体积光影、强对比及材质反射等表现手法是否适用，由本次艺术方向决定。",
             "禁止在负面提示词中加入与正面画风相冲突的标签。",
             "{{NAI_ARTIST_PLAN_RULES}}",
-            "smooth gradients、ambient occlusion、specular highlights、semi-realistic、soft 2.5D、refined material rendering 等都属于可选视觉工具",
+            "smooth gradients、ambient occlusion、specular highlights、semi-realistic、soft 2.5D、refined material rendering 等均为可选视觉工具",
         ):
             self.assertIn(phrase, prompt)
         for phrase in (
@@ -1526,21 +1537,24 @@ class ContextAndEntryTests(unittest.TestCase):
         )[0]
         self.assertIn("### 8.4 美术风格表达示例", section8_tail)
         self.assertIn(
-            "以下为可选视觉表达示例，其位置、数量和详略不代表任何画风优先级。",
+            "其位置、数量和详略不代表画风优先级",
             section8_tail,
         )
         self.assertIn(
-            "可参考标签：anime game cg, detailed illustration, precise lineart",
+            "精细二维商业游戏 CG：1.2::game cg, detailed illustration, refined anime illustration::",
             section8_tail,
         )
         self.assertIn(
-            "上述标签只是提供视觉表达方向。", section8_tail
+            "按实际主题选择、拆分、改写或省略其中的表达", section8_tail
         )
         self.assertIn(
-            "类别内的画师数量仅表示候选库规模，不代表该类别更适合当前主题。"
-            "先依据视觉需求确定类别，再在相应类别内选择适配画师。",
+            "候选库大小不代表风格优先级。选择真正适配本次画面的",
             section8_tail,
         )
+        self.assertNotIn("先依据视觉需求确定类别，再在相应类别内选择适配画师。", section8_tail)
+        self.assertIn("需要文字时在 positive 中保留 text 和指定文字", prompt)
+        self.assertIn("也不在 negative 中排斥所需文字", prompt)
+        self.assertNotIn("若画师已经由参考决定，可以直接删掉画师标签", prompt)
         self.assertIn(
             "当用户明确要求保留参考图画风时，优先通过兼容的线条、光影和上色描述完善作品，"
             "按需选择画师。若参考图仅用于角色身份或其他局部特征，则按本次美术目标自主决定"
@@ -1644,10 +1658,10 @@ class ContextAndEntryTests(unittest.TestCase):
         bundle = "\n".join(path.read_text(encoding="utf-8") for path in scripts)
         self.assertIn("显式锁定标签（locked_tags，可选）", bundle)
         self.assertIn("lockedTags", bundle)
-        self.assertIn("locked_tags:w.lockedTags.split", bundle)
-        self.assertIn(
-            "Array.isArray(x.locked_tags)?x.locked_tags:[]", bundle
-        )
+        self.assertRegex(bundle, r"locked_tags:[A-Za-z_$][\w$]*\.lockedTags\.split")
+        self.assertRegex(bundle, r"Array\.isArray\(([A-Za-z_$][\w$]*)\.locked_tags\)\?\1\.locked_tags:\[\]")
+        self.assertIn("NAI 最终负向提示词", bundle)
+        self.assertIn("nai_sampling", bundle)
 
 
 class PageAndLlmEntryTests(unittest.IsolatedAsyncioTestCase):
@@ -2325,21 +2339,24 @@ class NaiCanvasPolicyTests(unittest.IsolatedAsyncioTestCase):
         result, captured = await self._call_tool(
             message="画一张动漫肖像", prompt="圆润眼形，柔和脸部轮廓",
             artist_character_style=style, artist_character_style_source="explicit",
-            model="openai/gpt-image",
+            session_model="openai/gpt-image",
+            model="novelai/nai-diffusion-5-full",  # Stale LLM override has no authority.
         )
         self.assertEqual(result, "captured")
+        self.assertEqual(captured["bound_model_key"], "openai/gpt-image")
         self.assertNotIn("artist_character_style", captured["nai_clean_context"])
         self.assertNotIn("artist_character_style_source", captured["nai_clean_context"])
 
     async def test_artist_primary_category_only_on_resolved_nai(self):
-        for model, primary, expected in (
-            (None, "E", "E"), (None, "A", None),
-            ("openai/gpt-image", "E", None),
+        for session, model, primary, expected in (
+            (None, None, "E", "E"), (None, None, "A", None),
+            (None, "openai/gpt-image", "E", "E"),
+            ("openai/gpt-image", "novelai/nai-diffusion-5-full", "E", None),
         ):
-            with self.subTest(model=model, primary=primary):
+            with self.subTest(session=session, model=model, primary=primary):
                 result, captured = await self._call_tool(
                     message="画一张动漫肖像", prompt="商业 CG 风格肖像",
-                    model=model, artist_categories=["C", "E"], artist_primary_category=primary,
+                    session_model=session, model=model, artist_categories=["C", "E"], artist_primary_category=primary,
                 )
                 self.assertEqual(result, "captured")
                 self.assertEqual(captured["nai_clean_context"].get("artist_primary_category"), expected)
@@ -2795,22 +2812,24 @@ class NaiCanvasPolicyTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(clean_targets, [target])
 
-    async def test_18_session_and_single_model_overrides_skip_old_nai_legacy(self):
-        cases = [
-            {"session_model": "novelai/nai-diffusion-5-full"},
-            {"model": "novelai/nai-diffusion-5-full"},
-        ]
-        for extra in cases:
-            with self.subTest(extra=extra):
+    async def test_18_user_session_switch_and_llm_override_denied(self):
+        nai="novelai/nai-diffusion-5-full"
+        gpt="example/gpt-image-2.5"
+        for session, legacy, expected in ((nai,None,nai),(nai,gpt,nai),(None,nai,gpt),(gpt,nai,gpt)):
+            with self.subTest(session=session, legacy=legacy):
                 result, captured = await self._call_tool(
-                    message="画她全身站着",
-                    prompt="全身",
-                    global_model="example/gpt-image-2.5",
-                    **extra,
+                    message="画她全身站着", prompt="全身", global_model=gpt,
+                    session_model=session, model=legacy,
                 )
-                self.assertEqual(result, "captured")
-                self.assertNotIn("构图：纵向取景", captured["prompt"])
-                self.assertNotIn("构图：横向展开", captured["prompt"])
+                self.assertEqual(result,"captured")
+                self.assertEqual(captured["bound_model_key"],expected)
+                self.assertEqual(captured["bound_adapter_type"],AdapterType.NOVELAI if expected==nai else AdapterType.OPENAI)
+                self.assertNotIn("model",captured)
+                if expected==nai:
+                    self.assertNotIn("构图：纵向取景",captured["prompt"])
+                    self.assertNotIn("构图：横向展开",captured["prompt"])
+                else:
+                    self.assertIn("构图：纵向取景",captured["prompt"])
 
     async def test_19_non_nai_legacy_fullbody_behavior_remains(self):
         result, captured = await self._call_tool(

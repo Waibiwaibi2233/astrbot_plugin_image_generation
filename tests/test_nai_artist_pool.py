@@ -243,7 +243,9 @@ class ArtistPoolTests(unittest.TestCase):
         self.assertIn(pool.ARTIST_PLAN_MARKER, section)
         self.assertNotIn("artist:", section)
         rendered = pool.render_candidate_prompt(prompt)
-        self.assertIn("所有画师类别 A～O 地位平等", rendered)
+        self.assertIn("A～O 共15类", rendered)
+        self.assertIn("artist_plan 是上游和程序已完成的本次候选计划", rendered)
+        self.assertIn("在本次已提供的候选内按需选择", rendered)
         self.assertNotIn(pool.ARTIST_PLAN_MARKER, rendered)
         self.assertEqual(len(catalog), 15)
 
@@ -683,6 +685,19 @@ class CleanerRequestTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result.ok)
         self.assertEqual(len(calls), 2)
         self.assertEqual(calls[0]["messages"][1], calls[1]["messages"][1])
+
+    async def test_validation_retry_warning_is_not_token_overflow(self):
+        cleaner = self.load_cleaner(self.template())
+        plan = pool.make_artist_plan(categories=["E"])
+        outputs = iter(["1.2::clouds", "clouds"])
+        async def mock(*args, **kwargs):
+            return self.response(next(outputs)), None, 0.1
+        cleaner._post_chat = mock
+        result = await cleaner.clean("clouds", artist_plan=plan)
+        self.assertTrue(result.ok)
+        self.assertEqual(result.attempts, 2)
+        self.assertTrue(any("校验重试" in w for w in result.warnings))
+        self.assertFalse(any("token 超限" in w for w in result.warnings))
 
     async def test_missing_required_artist_stops_after_one_retry(self):
         cleaner = self.load_cleaner(self.template())

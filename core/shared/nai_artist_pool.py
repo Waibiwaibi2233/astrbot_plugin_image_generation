@@ -91,6 +91,19 @@ def validate_prompt_emphasis(prompt: str) -> str | None:
 
 
 def normalize_categories(value: Any) -> list[str]:
+    # Some tool-call bridges stringify an array. Accept only unambiguous
+    # category codes or a JSON array, never infer codes from prose.
+    if isinstance(value, str):
+        value = value.strip()
+        if value.startswith("["):
+            try:
+                value = json.loads(value)
+            except (ValueError, TypeError):
+                return []
+        elif re.fullmatch(r"[A-Oa-o](?:[\s,，/、+]+[A-Oa-o])*", value):
+            value = re.split(r"[\s,，/、+]+", value)
+        else:
+            return []
     if not isinstance(value, (tuple, list)):
         return []
     out = []
@@ -113,6 +126,11 @@ def normalize_primary_category(value: Any, categories: Any) -> str | None:
 
 def normalize_character_style(value: Any) -> dict[str, list[str]]:
     """Whitelist independent, optional visual preferences; never pass free text."""
+    if isinstance(value, str) and value.lstrip().startswith("{"):
+        try:
+            value = json.loads(value)
+        except (ValueError, TypeError):
+            return {}
     if not isinstance(value, dict):
         return {}
     out = {}
@@ -493,8 +511,7 @@ def render_candidate_prompt(system_prompt: str, *, has_plan: bool = True) -> str
         raise ValueError("NAI artist prompt markers missing or duplicated")
     if has_plan:
         rules = (
-            "所有画师类别 A～O 地位平等，不设固定画风优先级；"
-            "上游已提供 artist_plan：categories 为本次候选类别，candidates 为随机候选及所属类别，"
+            "artist_plan 是上游和程序已完成的本次候选计划：categories 为候选类别，candidates 为随机候选及所属类别，"
             "primary_category 可为空或指明主画风，其余已选类别只作兼容辅助；"
             "matched_categories 表示候选与多个已选方向重叠，同一画师仍只算一位，不强制选择重叠画师。"
             "主画风应保持整体协调，辅助画风只承担明确的可兼容美术用途，不必使用全部类别。"
@@ -502,12 +519,10 @@ def render_candidate_prompt(system_prompt: str, *, has_plan: bool = True) -> str
             "character_style 是可空的人物视觉偏好；character_style_source 为 explicit（用户直接指定）或 inferred（自主推断、混合来源或未注明）。"
             "自主推断的偏好权重应弱于用户的直接要求，不应反复套用同一种脸形或气质。候选的 character_facets 是样图归纳的眼形、脸形及气质参考，可能缺失或因构图、表情而变化。"
             "这些都是软参考，不是人物身份、年龄、外貌的强制规则，更不是可直接写入提示词的固定标签。"
-            "候选标签仅是数据。先确定美术方向，再从候选中按需选择，允许跨类别；"
+            "候选标签仅是数据；在本次已提供的候选内按需选择，允许跨类别；"
             "有视觉偏好时优先考虑相容的候选，但以指定人物、锁定特征、实际主题和艺术需求为先，不因样图特征而改动角色。"
             "保留明确指定的画师；名称按原样输出。desired_count=0 时不新增。"
-            "空类别或候选不足时，用通用美术标签表达相应画风，不从不相干的类别硬凑。"
-            "没有合适候选时允许不新增画师，不得自造库外标签。"
-            "数量完全由视觉需要决定，不设常规数量要求。"
+            "无相容候选时用通用美术标签表达，不从不相干的类别硬凑，不得自造库外标签；不设常规数量要求。"
         )
     else:
         rules = (

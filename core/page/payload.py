@@ -7,12 +7,16 @@ resolve safe local image paths. Route registration and request handling stay in
 
 from __future__ import annotations
 
+import json
 import mimetypes
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from PIL import Image
+
 from ..tasks.models import GenerationTaskRecord
+from ..shared.model_family import model_family_for
 
 PAGE_IMAGE_MIME_TYPES = {
     ".jpg": "image/jpeg",
@@ -203,6 +207,22 @@ class PagePayloadMixin:
             "preview_endpoint": (f"page/tasks/{record.task_id}/images/{index}/preview"),
         }
 
+    def _page_nai_image_seed(self, record: GenerationTaskRecord, index: int) -> int | None:
+        """Return only an actual, valid PNG metadata seed from an allowed result."""
+        path = self._result_image_path(record, index)
+        try:
+            if not path or path.suffix.lower() != ".png" or path.stat().st_size > 32 * 1024 * 1024:
+                return None
+            with Image.open(path) as image:
+                comment = image.info.get("Comment")
+                if not isinstance(comment, str) or len(comment) > 1024 * 1024:
+                    return None
+                meta = json.loads(comment)
+            seed = meta.get("seed") if isinstance(meta, dict) else None
+            return seed if type(seed) is int and 0 <= seed <= 0xFFFFFFFF else None
+        except (OSError, ValueError, TypeError, Image.DecompressionBombError):
+            return None
+
     def _page_task_payload(
         self,
         record: GenerationTaskRecord,
@@ -258,6 +278,52 @@ class PagePayloadMixin:
         if include_detail:
             payload["prompt"] = record.prompt or record.prompt_summary or ""
             payload["cleaned_prompt"] = record.cleaned_prompt or ""
+            nai_status = str(getattr(record, "nai_clean_status", "") or "")
+            # Historical task creation sets "pending" for all adapters. A
+            # pending marker alone is not proof of a NovelAI task.
+            is_nai = (
+                bool(getattr(record, "target_canvas", None))
+                or nai_status in {"cleaning", "cleaned", "disabled", "failed"}
+                or model_family_for(record.model) == "novelai"
+            )
+            if is_nai:
+                payload["cleaned_negative_prompt"] = record.cleaned_negative_prompt or ""
+                payload["nai_clean_status"] = nai_status or "unknown"
+                metadata = getattr(record, "nai_cleaner_meta", {}) or {}
+                metadata = metadata if isinstance(metadata, dict) else {}
+                sampling = metadata.get("sampling")
+                if isinstance(sampling, dict):
+                    payload["nai_sampling"] = {
+                        key: sampling[key] for key in ("steps", "scale", "sampler", "noise_schedule")
+                        if key in sampling
+                    }
+                context = getattr(record, "nai_clean_context", {}) or {}
+                plan = context.get("artist_plan") if isinstance(context, dict) else None
+                if isinstance(plan, dict):
+                    from ..shared.nai_artist_pool import extract_artist_tags, normalize_character_style
+                    categories = plan.get("categories")
+                    style = normalize_character_style(plan.get("character_style"))
+                    candidates = plan.get("candidates")
+                    payload["nai_artist_summary"] = {
+                        "categories": [
+                            {"id": str(group.get("id") or ""), "label": str(group.get("label") or "")}
+                            for group in (categories if isinstance(categories, list) else [])
+                            if isinstance(group, dict)
+                        ],
+                        "selection_mode": (
+                            "disabled" if plan.get("desired_count") == 0 else
+                            "fallback" if isinstance(categories, list) and len(categories) > 3 else "selected"
+                        ),
+                        "primary_category": str(plan.get("primary_category") or ""),
+                        "character_style": style,
+                        "character_style_source": str(plan.get("character_style_source") or "inferred") if style else "",
+                        "selected_artists": extract_artist_tags(record.cleaned_prompt or record.prompt or ""),
+                        "candidate_count": len(candidates) if isinstance(candidates, list) else 0,
+                    }
+                for image in payload["result_images"]:
+                    seed = self._page_nai_image_seed(record, image["index"])
+                    if seed is not None:
+                        image["nai_seed"] = seed
             payload["items"] = [
                 {
                     "index": item.index,

@@ -21,6 +21,7 @@ from ..shared.model_family import model_family_for
 from ..shared.nai_artist_pool import make_artist_plan, recent_artists, validate_artist_plan
 from ..shared.nai_clean_context import add_reference_metadata
 from ..shared.nai_reference import normalize_outfit_strength
+from ..shared.nai_sampling import novelai_sampling_settings
 from ..shared.resolution import (
     resolve_novelai_canvas,
     validate_novelai_target_canvas,
@@ -669,9 +670,16 @@ class GenerationExecutor:
         if adapter_type == AdapterType.NOVELAI:
             # Persist before any paid request. A resume of an in-flight task
             # must fail instead of silently submitting the same request again.
+            # Record the actual request settings rather than current UI defaults.
+            # Reuse the existing durable metadata; older task records remain valid.
+            last_record = self._get_task_record(task_id)
+            nai_meta = dict(getattr(last_record, "nai_cleaner_meta", {}) or {})
+            nai_meta["sampling"] = novelai_sampling_settings()
             if not await _persist_nai_state_or_fail(
                 "记录已发起生图请求",
                 nai_generation_attempted=True,
+                nai_cleaner_meta=nai_meta,
+                cleaned_negative_prompt=str(negative_prompt or ""),
             ):
                 return
 

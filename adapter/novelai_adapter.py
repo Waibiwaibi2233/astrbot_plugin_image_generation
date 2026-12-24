@@ -20,8 +20,11 @@ from ..core.shared.nai_reference import (
     OUTFIT_REFERENCE_CAPTION,
     normalize_outfit_strength,
 )
+from ..core.shared.nai_sampling import (
+    NAI_STEPS, NAI_CFG_DEFAULT, NAI_SAMPLER, NAI_NOISE_SCHEDULE,
+    novelai_sampling_settings,
+)
 from ..core.shared.resolution import (
-    NOVELAI_MAX_STEPS,
     resolve_novelai_canvas,
     validate_novelai_target_canvas,
 )
@@ -32,6 +35,10 @@ from ..core.shared.types import (
 )
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+# Single normal canvas PNG should be only a few MiB. Retain generous limits
+# without allowing a malformed ZIP to decompress arbitrarily large entries.
+NAI_MAX_RESPONSE_BYTES = 64 * 1024 * 1024
+NAI_MAX_PNG_BYTES = 32 * 1024 * 1024
 
 # NovelAI V5 reference canvas buckets.  The V5 client center-crops/scales
 # references to the closest aspect bucket instead of accepting arbitrary sizes.
@@ -69,10 +76,10 @@ class NovelAIAdapter(BaseImageAdapter):
     DEFAULT_MODEL = "nai-diffusion-5-full"
     ACTION = "generate"
     PARAMS_VERSION = 4
-    STEPS = 28
-    SCALE = 6.0
-    SAMPLER = "k_euler_ancestral"
-    NOISE_SCHEDULE = "karras"
+    STEPS = NAI_STEPS
+    SCALE = NAI_CFG_DEFAULT
+    SAMPLER = NAI_SAMPLER
+    NOISE_SCHEDULE = NAI_NOISE_SCHEDULE
     N_SAMPLES = 1
 
     RESOLUTION_SIZES: dict[str, tuple[int, int]] = {
@@ -137,6 +144,8 @@ class NovelAIAdapter(BaseImageAdapter):
             )
         except (TypeError, ValueError):
             value = self.DEFAULT_IMG2IMG_STRENGTH
+        if not math.isfinite(value):
+            value = self.DEFAULT_IMG2IMG_STRENGTH
         return max(0.05, min(0.95, value))
 
     def _is_retryable_error(self, error: str) -> bool:
@@ -159,12 +168,16 @@ class NovelAIAdapter(BaseImageAdapter):
         try:
             with Image.open(io.BytesIO(data)) as opened:
                 opened.seek(0)
-                if opened.size in _NAI_V5_BUCKET_SET:
+                opened.load()  # validate pixels even when canvas needs no resize
+                if (opened.format == "PNG" and opened.size in _NAI_V5_BUCKET_SET
+                        and opened.getexif().get(274, 1) == 1
+                        and not getattr(opened, "is_animated", False)):
                     return data
-                if opened.mode in {"RGBA", "LA", "PA"} or "transparency" in opened.info:
-                    image = opened.convert("RGBA")
+                oriented = ImageOps.exif_transpose(opened)
+                if oriented.mode in {"RGBA", "LA", "PA"} or "transparency" in oriented.info:
+                    image = oriented.convert("RGBA")
                 else:
-                    image = opened.convert("RGB")
+                    image = oriented.convert("RGB")
             log_ratio = math.log(image.width / image.height)
             width, height = min(
                 NAI_V5_REFERENCE_BUCKETS,
@@ -172,8 +185,6 @@ class NovelAIAdapter(BaseImageAdapter):
                     log_ratio - math.log(size[0] / size[1])
                 ),
             )
-            if image.size == (width, height):
-                return data
             scale = max(width / image.width, height / image.height)
             scaled_width = max(
                 math.floor(image.width * scale + 0.5), width
@@ -226,13 +237,14 @@ class NovelAIAdapter(BaseImageAdapter):
         try:
             with Image.open(io.BytesIO(data)) as opened:
                 opened.seek(0)
-                if opened.mode != "RGB":
-                    image = opened.convert("RGB")
-                else:
-                    image = opened.copy()
+                opened.load()
+                if (opened.format == "PNG" and opened.mode == "RGB"
+                        and opened.size == (target_width, target_height)
+                        and opened.getexif().get(274, 1) == 1
+                        and not getattr(opened, "is_animated", False)):
+                    return data
+                image = ImageOps.exif_transpose(opened).convert("RGB")
             original_size = image.size
-            if original_size == (target_width, target_height):
-                return data
             fitted = ImageOps.fit(
                 image,
                 (target_width, target_height),
@@ -267,10 +279,7 @@ class NovelAIAdapter(BaseImageAdapter):
             "params_version": self.PARAMS_VERSION,
             "width": width,
             "height": height,
-            "steps": min(self.STEPS, NOVELAI_MAX_STEPS),
-            "scale": self.SCALE,
-            "sampler": self.SAMPLER,
-            "noise_schedule": self.NOISE_SCHEDULE,
+            **novelai_sampling_settings(),
             "n_samples": self.N_SAMPLES,
             "negative_prompt": str(negative or ""),
             # The positive prompt already carries the selected quality preset
@@ -403,30 +412,62 @@ class NovelAIAdapter(BaseImageAdapter):
 
     def _extract_png_images(self, data: bytes, task_id: str | None = None) -> list[bytes]:
         """Extract PNG images from the NAI ZIP response."""
-        if not data:
+        if not data or len(data) > NAI_MAX_RESPONSE_BYTES:
             return []
+
+        def valid_png(payload: bytes) -> bool:
+            if not payload.startswith(PNG_SIGNATURE) or len(payload) > NAI_MAX_PNG_BYTES:
+                return False
+            try:
+                with Image.open(io.BytesIO(payload)) as image:
+                    # A paid result must be a decodable normal-size PNG. Keep
+                    # modest slack for provider variants, not unbounded pixels.
+                    if image.format != "PNG" or image.width * image.height > 4 * 1024 * 1024:
+                        return False
+                    image.verify()
+                with Image.open(io.BytesIO(payload)) as image:
+                    image.load()
+                return True
+            except Exception:
+                return False
+
         if data.startswith(PNG_SIGNATURE):
-            return [data]
+            return [data] if valid_png(data) else []
         if zipfile.is_zipfile(io.BytesIO(data)):
             images: list[bytes] = []
-            with zipfile.ZipFile(io.BytesIO(data)) as archive:
-                for info in sorted(archive.infolist(), key=lambda item: item.filename):
-                    if info.is_dir():
-                        continue
-                    try:
-                        payload = archive.read(info)
-                    except Exception as exc:  # noqa: BLE001
-                        logger.warning(
-                            f"{self._get_log_prefix(task_id)} 读取 NAI ZIP 条目失败: "
-                            f"{safe_log_error_body(exc, 160)}"
-                        )
-                        continue
-                    if info.filename.lower().endswith(".png") and payload.startswith(
-                        PNG_SIGNATURE
-                    ):
-                        images.append(payload)
+            total = 0
+            try:
+                with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                    for info in sorted(archive.infolist(), key=lambda item: item.filename):
+                        if info.is_dir() or not info.filename.lower().endswith(".png"):
+                            continue
+                        if info.file_size > NAI_MAX_PNG_BYTES or total + info.file_size > NAI_MAX_RESPONSE_BYTES:
+                            continue
+                        total += info.file_size
+                        try:
+                            payload = archive.read(info)
+                        except Exception as exc:  # noqa: BLE001
+                            logger.warning(
+                                f"{self._get_log_prefix(task_id)} 读取 NAI ZIP 条目失败: "
+                                f"{safe_log_error_body(exc, 160)}"
+                            )
+                            continue
+                        if valid_png(payload):
+                            images.append(payload)
+            except (zipfile.BadZipFile, OSError, ValueError):
+                return []
             return images
         return []
+
+    @staticmethod
+    async def _read_limited_response(response: Any) -> bytes:
+        """Read the paid response once, with a cap before ZIP/PNG parsing."""
+        data = bytearray()
+        async for chunk in response.content.iter_chunked(64 * 1024):
+            if len(data) + len(chunk) > NAI_MAX_RESPONSE_BYTES:
+                raise ValueError("NovelAI 响应体超过安全大小限制")
+            data.extend(chunk)
+        return bytes(data)
 
     async def _generate_once(self, request: GenerationRequest) -> GenerationResult:
         """Send one NAI V5 generation request and extract returned PNG data."""
@@ -491,7 +532,7 @@ class NovelAIAdapter(BaseImageAdapter):
             ) as response:
                 duration = time.time() - start_time
                 self._log_response_status(request, response.status, duration)
-                data = await response.read()
+                data = await self._read_limited_response(response)
                 if response.status != 200:
                     error_text = data.decode("utf-8", "replace")
                     self._log_api_error(request, response.status, duration, error_text)

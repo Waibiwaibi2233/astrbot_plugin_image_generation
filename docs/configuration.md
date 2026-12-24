@@ -204,6 +204,6 @@ Page 生图的宽高比和分辨率默认选择「自动（预设优先）」。
 | `manage_image_tasks`  | 生图任务工具 | 查看当前会话任务列表、查看任务详情、取消仍在进行的任务。              |
 | `edit_image_presets`  | 预设编辑工具 | 创建或删除预设（含宽高比、分辨率和参考图 URL）；默认不启用，开启后 AI 可修改预设配置，但不会编辑人设。 |
 
-`generate_image` 的可选参数 `model` 接受 `list_image_models` 返回的完整 `供应商/模型` 标识，仅用于本次任务。省略时按当前会话配置选择模型，找不到会话绑定时使用全局默认。指定的模型不在可用列表时，工具会提示查询列表。
+`generate_image` 始终使用当前用户会话已生效的生图模型，未绑定会话模型时跟随全局默认。LLM 不提供 `model` 覆盖参数，历史工具调用遗留的 `model` 值也不会参与模型解析。模型由用户通过 `/生图模型 <序号>`、`/生图模型 重置` 或受信任管理入口切换；`list_image_models` 只读查询。已开始的任务保留提交时的服务器模型选择，后续切换仅影响之后的任务。Page/API 显式模型参数不受此限制。
 
 LLM 生图工具还支持 `preset`、`persona`、`aspect_ratio`、`resolution`、`image_count`、`avatar_references`、`reference_images` 和 `use_context_images` 参数。`avatar_references` 可填写 `self`、`sender` 或用户 ID；`reference_images` 支持网络图片 URL，本地路径仅允许当前会话 workspace、AstrBot temp 目录和本插件数据目录。命中的预设或人设会自动带入各自配置的参考图。仅在 LLM 改图显式传入 `use_context_images=true` 时，插件才会按需取得参考图，纯文生图不会自动取图。优先级为当前消息或引用消息中的图片、同一发送者最近缓存的图片、近期历史中最后一条带图的用户消息。缓存按会话和发送者隔离，只保存该发送者直接发送的图片，因此群聊中不会取到其他成员的图片，引用旧图也不会覆盖缓存。未找到可用图片时会取消任务，不会降级为纯文生图。

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import shutil
 from collections.abc import Coroutine
 from pathlib import Path
@@ -306,6 +307,55 @@ class ImageGenerationPlugin(CommandHandlerMixin, Star):
     ) -> None:
         """Inject ephemeral recent LLM image task state without persisting to history."""
         self.llm_result_handler.inject_recent_task_context(event, req)
+        self._apply_nai_artist_tool_contract(event, req)
+
+    def _apply_nai_artist_tool_contract(self, event: AstrMessageEvent, req: ProviderRequest) -> None:
+        """Advertise the server-selected adapter; require artist decisions only for NAI.
+
+        AstrBot builds the request ToolSet before on_llm_request. Clone the
+        tool/schema, never mutate shared registrations or other sessions.
+        Older/custom runners without a ToolSet keep the descriptive fallback;
+        runtime model locking in ImageGenerationTool still applies to them.
+        """
+        toolset = getattr(req, "func_tool", None)
+        tools = getattr(toolset, "tools", None)
+        if not isinstance(tools, list):
+            return
+        try:
+            _, config = self.resolve_session_model(event.unified_msg_origin)
+        except Exception:
+            return
+        adapter_type = getattr(config, "type", None)
+        if adapter_type is None:
+            return
+        is_nai = adapter_type == AdapterType.NOVELAI
+        for index, tool in enumerate(tools):
+            if not isinstance(tool, ImageGenerationTool) or not getattr(tool, "active", True):
+                continue
+            params = copy.deepcopy(tool.parameters)
+            fields = ("artist_categories", "artist_character_style", "artist_character_style_source")
+            if is_nai:
+                if not all(field in params.get("properties", {}) for field in fields):
+                    return
+                params["required"] = list(dict.fromkeys([*params.get("required", []), *fields]))
+                mode_notice = (
+                    "【当前会话生图适配器为 NovelAI】模型已由会话配置确定，"
+                    "按 NAI 美术类别及人物视觉偏好规则提交选择；不得切换模型。"
+                )
+            else:
+                # GPT Image and other adapters keep their original required fields.
+                mode_notice = (
+                    "【当前会话生图适配器非 NovelAI】按当前模型的原有规则生图，"
+                    "不需要填写 NAI 专用美术类别及人物视觉偏好；不得切换模型。"
+                )
+            replacement = copy.copy(tool)
+            replacement.parameters = params
+            replacement.description = mode_notice + tool.description
+            request_toolset = copy.copy(toolset)
+            request_toolset.tools = list(tools)
+            request_toolset.tools[index] = replacement
+            req.func_tool = request_toolset
+            return
 
     @filter.on_llm_tool_respond()
     async def track_external_image_delivery(
@@ -472,23 +522,31 @@ class ImageGenerationPlugin(CommandHandlerMixin, Star):
         unified_msg_origin: str | None = None,
         *,
         requested_model: str | None = None,
+        server_bound: bool = False,
     ) -> tuple[ImageGenerator, str]:
         """Select a generator for a new request and validate its credentials.
 
-        An explicit request must match a selectable model. An omitted model uses
-        the current session binding or the global default.
+        An external explicit request must match a selectable model. An omitted
+        model uses the current session binding or global default. A trusted
+        server-bound snapshot (only from the LLM entrypoint) may be an existing
+        configured global default not listed in selectable models; it must
+        resolve to precisely the same key and cannot fall back.
 
         Raises:
             GenerationTaskCreationError: If the model, adapter or API key is unavailable.
         """
         model = str(requested_model or "").strip()
-        if model and model not in self.config_manager.available_models:
+        if server_bound and not model:
+            raise GenerationTaskCreationError("model_not_found", "当前会话未绑定有效生图模型")
+        if model and not server_bound and model not in self.config_manager.available_models:
             raise GenerationTaskCreationError(
                 "model_not_found", f"未知生图模型: {model}"
             )
         generator, model_key = self.get_generator_for_session(
             unified_msg_origin, explicit_model=model
         )
+        if server_bound and model_key != model:
+            raise GenerationTaskCreationError("model_not_found", "当前生图模型配置已变化，请重新发起生图")
         if not generator or not generator.adapter:
             raise GenerationTaskCreationError(
                 "generator_not_initialized", "生图生成器未初始化"
@@ -804,6 +862,8 @@ class ImageGenerationPlugin(CommandHandlerMixin, Star):
         gif_requested: bool = False,
         model: str | None = None,
         requested_model: str | None = None,
+        server_bound_model: bool = False,
+        server_bound_adapter_type: AdapterType | None = None,
         reference_mode: str = "auto",
         outfit_reference_count: int = 0,
         outfit_reference_strength: float = 1.0,
@@ -812,8 +872,10 @@ class ImageGenerationPlugin(CommandHandlerMixin, Star):
     ) -> GenerationTaskRecord:
         """Create and track an image generation task in the unified task manager.
 
-        Pass the resolved model key as `model` and any explicit per-request
+        Pass the resolved model key as `model` and an explicit per-request
         choice as `requested_model` so it is revalidated before queueing.
+        Only internal LLM tool code passes server_bound_model=True, denoting
+        the trusted snapshot from the user-controlled session configuration.
         """
         if preset is None:
             preset, preset_label = format_template_summary(
@@ -886,7 +948,11 @@ class ImageGenerationPlugin(CommandHandlerMixin, Star):
             )
         if sender_id:
             caller_type = "user"
-        if str(requested_model or "").strip():
+        if server_bound_model:
+            resolved_generator, current_model = self.prepare_generation_model(
+                unified_msg_origin or None, requested_model=requested_model, server_bound=True
+            )
+        elif str(requested_model or "").strip():
             resolved_generator, current_model = self.prepare_generation_model(
                 unified_msg_origin or None, requested_model=requested_model
             )
@@ -899,6 +965,8 @@ class ImageGenerationPlugin(CommandHandlerMixin, Star):
         resolved_adapter_type = getattr(
             getattr(resolved_generator, "adapter_config", None), "type", None
         )
+        if server_bound_model and server_bound_adapter_type is not None and resolved_adapter_type != server_bound_adapter_type:
+            raise GenerationTaskCreationError("model_not_found", "当前生图模型适配器已变化，请重新发起生图")
         if resolved_adapter_type == AdapterType.NOVELAI:
             canvas, canvas_error = resolve_novelai_canvas(
                 aspect_ratio=aspect_ratio,

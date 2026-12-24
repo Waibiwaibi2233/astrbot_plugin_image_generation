@@ -351,9 +351,7 @@ class NAIPromptCleaner:
                         return (
                             None,
                             f"清洗器 HTTP {response.status}: "
-                            + safe_log_text(text, 300).replace(
-                                api_key, "<REDACTED>"
-                            ),
+                            + safe_log_text(text.replace(api_key, "<REDACTED>"), 300),
                             elapsed,
                         )
                     return text, None, elapsed
@@ -366,7 +364,7 @@ class NAIPromptCleaner:
             )
         except Exception as exc:  # noqa: BLE001
             elapsed = time.monotonic() - started
-            detail = safe_log_text(str(exc), 200).replace(api_key, "<REDACTED>")
+            detail = safe_log_text(str(exc).replace(api_key, "<REDACTED>"), 200)
             return (
                 None,
                 f"清洗器请求失败: {type(exc).__name__}: {detail}",
@@ -487,7 +485,7 @@ class NAIPromptCleaner:
 
         total_elapsed = 0.0
         attempts = 0
-        last_failure: NAIPromptCleanResult | None = None
+        retry_reason = ""
         compression_hint = ""
         max_attempts = 1 + NAI_CLEANER_MAX_COMPRESSION_RETRIES
         for attempt in range(1, max_attempts + 1):
@@ -581,6 +579,7 @@ class NAIPromptCleaner:
                 # Use the existing one-retry budget, including compression.
                 # Never send a malformed result or silently rewrite weights.
                 if attempt < max_attempts:
+                    retry_reason = "validation"
                     compression_hint = (
                         "\n\n[校验重试要求] 上次输出未通过本地校验："
                         f"{validation_error}。保留原始需求、指定画师、指定文字及本次候选池，"
@@ -629,10 +628,12 @@ class NAIPromptCleaner:
                 positive_tokens <= NAI_V5_FULL_TOKEN_LIMIT
                 and negative_tokens <= NAI_V5_FULL_TOKEN_LIMIT
             ):
-                if attempt > 1:
+                if retry_reason == "compression":
                     result.warnings.append(
                         "NAI V5 token 超限后已按压缩要求重试并满足长度限制"
                     )
+                elif retry_reason == "validation":
+                    result.warnings.append("NAI 清洗结果经校验重试后已通过")
                 return result
 
             over_message = (
@@ -668,10 +669,10 @@ class NAIPromptCleaner:
                 NAI_V5_FULL_TOKEN_LIMIT,
                 total_elapsed,
             )
+            retry_reason = "compression"
             compression_hint = self._compression_hint(
                 positive_tokens, negative_tokens
             )
-            last_failure = result
         return self._failure(
             "NAI 提示词清洗失败：未得到满足长度限制的结果",
             elapsed_seconds=total_elapsed,
