@@ -50,7 +50,16 @@ from ..config.templates import (
     normalize_name_items,
     resolve_named_templates,
 )
-from ..generation.options import is_explicit_size, split_gif_prompt_option
+from ..generation.image_planner import (
+    CAMERA_PRESETS, PERSONAL_CAMERA_PRESETS, ImagePlanner, explicit_style, merge_plan,
+    can_use_personal_camera_presets, restrict_personal_camera_presets,
+)
+from ..generation.options import is_explicit_size, normalize_tool_bool, split_gif_prompt_option
+from ..generation.gpt_image_context import (
+    attach_reference_guidance, is_gpt_image_adapter, nearest_gpt_aspect,
+    normalize_gpt_operation, resolve_gpt_operation,
+    single_user_input_index,
+)
 from ..generation.reference_collector import (
     ContextReferenceImageNotFoundError,
     ReferenceImageFetchError,
@@ -69,7 +78,8 @@ from ..shared.logging import (
     safe_log_text,
 )
 from ..shared.nai_reference import normalize_outfit_strength
-from ..shared.nai_artist_pool import CATEGORY_IDS, MAX_ARTISTS, MAX_CATEGORIES, CHARACTER_FACETS
+from ..shared.nai_artist_pool import CATEGORY_IDS, MAX_ARTISTS, MAX_CATEGORIES
+from ..shared.nai_artist_pool import CHARACTER_FACETS
 from ..shared.nai_clean_context import (
     add_reference_metadata,
     build_nai_clean_context,
@@ -132,6 +142,8 @@ async def _start_generation_task(
     outfit_reference_strength: float = 1.0,
     outfit_reference_from_context: bool = False,
     nai_clean_context: dict[str, Any] | None = None,
+    gpt_operation: str | None = None,
+    gpt_preserve_frame: bool = False,
 ) -> ToolExecResult:
     """Validate and schedule using the server-bound model snapshot, never LLM arguments."""
     if not bound_model_key:
@@ -148,6 +160,7 @@ async def _start_generation_task(
     adapter_type = getattr(
         getattr(generator, "adapter_config", None), "type", None
     )
+    gpt_image = is_gpt_image_adapter(getattr(generator, "adapter_config", None), model_key)
     if model_key != bound_model_key or (bound_adapter_type is not None and adapter_type != bound_adapter_type):
         return "❌ 当前生图模型配置已变化，请重新发起生图。"
     normalized_resolution, resolution_error = normalize_requested_resolution(
@@ -215,8 +228,10 @@ async def _start_generation_task(
     task_id = new_task_id()
     try:
         template_images = filter_template_images_for_adapter(
-            template_images or [], personas=personas, generator=generator
+            template_images or [], personas=personas, generator=generator,
+            **({"gpt_operation": gpt_operation} if gpt_image else {}),
         )
+        gpt_reference_map: list[dict[str, Any]] = []
         try:
             images_data = await collect_tool_reference_images(
                 plugin.image_processor,
@@ -229,6 +244,7 @@ async def _start_generation_task(
                 avatar_references=avatar_references,
                 template_images=template_images,
                 task_id=task_id,
+                **({"reference_map_out": gpt_reference_map} if gpt_image else {}),
             )
         except ContextReferenceImageNotFoundError:
             raise
@@ -353,6 +369,15 @@ async def _start_generation_task(
             outfit_reference_strength=outfit_strength,
         )
 
+        if gpt_image and gpt_reference_map:
+            operation = normalize_gpt_operation(gpt_operation) or "reference"
+            prompt, nai_clean_context = attach_reference_guidance(
+                prompt, nai_clean_context, gpt_reference_map, operation
+            )
+            if gpt_preserve_frame and operation == "edit":
+                base_index = single_user_input_index(gpt_reference_map)
+                if base_index is not None:
+                    aspect_ratio = nearest_gpt_aspect(images_data[base_index - 1], ASPECT_RATIO_OPTIONS) or aspect_ratio
         record = plugin.create_generation_task(
             task_id=task_id,
             source="LLM工具",
@@ -450,6 +475,7 @@ def resolve_persona_selection(
                 "指定了别的角色选 other；纯风景或物品选 none。"
             )
 
+    kwargs["subject"] = subject
     if subject in {"other", "none"}:
         if names:
             return [], (
@@ -598,16 +624,11 @@ class ImageGenerationTool(FunctionTool[AstrAgentContext]):
         "使用当前会话已生效的生图模型生成或修改图片；支持普通生图、多预设、自拍、人像、头像和多个人设照片。"
         "生图模型只能由用户通过 /生图模型 指令或受信任的管理入口切换。不得自行换模型；"
         "用户要求换模型时，先请用户执行 /生图模型 切换，不用自然语言代替该指令。"
-        "【仅 NovelAI】每次生图先自主决定美术方向并填写 artist_categories（1～3个类别代码）；"
-        "即使用户只给简单主题或没有指定画风，也应主动选择，不把全库回退当常规。"
-        "人物图另行评估并填写 artist_character_style 与来源 artist_character_style_source，"
-        "明确人物视觉要求优先匹配；没有直接要求时，只要对画面有帮助即可自主推断，"
-        "各维度独立于美术类别，不占1～3类名额，不要求填全，且不得改动角色设定。"
-        "无人物或偏好不适用时填空对象 {}，对应来源 inferred；当前会话非 NovelAI 时不填写这些字段。"
+        "插件会自主规划画幅、拍摄预设和画风；NovelAI 还会规划美术方向和人物视觉偏好。只需描述画面与明确要求。"
         "每次调用必须先填 subject 声明画面主角：画机器人本人、或用户只说“拍张照/来张自拍/画个人像”"
         "没指定对象时填 self；用户要别的角色或别的人时填 other，并把该角色的外貌、名字写进 prompt，"
         "此时 persona 必须留空；只画风景、物品、场景时填 none。"
-        "persona 只在 subject=self 时按需填写，只配置一个人设时留空可自动套用；多个人设时请选择，未配置时仅按 prompt 生图。"
+        "persona 只在 subject=self 时按需填写，仅配置一个人设时可自动套用，多个时明确选择。"
         "修改用户当前消息、引用消息或此前聊天中的图片时，必须将 use_context_images 设为 true，"
         "不要只在 prompt 中描述‘参考图’。"
         "当用户发来服装/穿搭图并说要让人物穿这套/这件/同款衣服时，必须使用服装参考功能："
@@ -625,13 +646,13 @@ class ImageGenerationTool(FunctionTool[AstrAgentContext]):
                 },
                 "preset": {
                     "type": "string",
-                    "description": "拍摄方式明确时须在本字段填写对应的预设名称：若已有对应预设则填写，例如「他拍」「自拍」「对镜自拍」；未配置这些预设时直接用 prompt 描述拍法。未指定拍法的普通插画可省略本字段。一个或多个已配置的预设名称，多个名称用空格分隔。预设自带的宽高比/分辨率是低优先级默认；如果本次构图需要主动选择画幅，仍应在 aspect_ratio 明确写出，以覆盖预设默认。",
+                    "description": "拍摄方式明确时须在本字段填写对应的预设名称：别人拍机器人填「他拍」，前置直拍填「自拍」，拍镜中像填「对镜自拍」；仅在 prompt 描述拍法不算填写。未指定拍法的普通插画可省略本字段。一个或多个已配置的预设名称，多个名称用空格分隔。预设自带的宽高比/分辨率是低优先级默认；如果本次构图需要主动选择画幅，仍应在 aspect_ratio 明确写出，以覆盖预设默认。",
                 },
                 "persona": {
                     "type": "string",
                     "description": (
                         "可选，已配置的人设名，多个用空格分隔。"
-                        "subject=self 时只配置一个人设可留空自动套用；多个人设须明确选择；无已配置人设不注入。"
+                        "subject=self 且只有一个已配置人设时可留空；"
                         "subject=other 或 none 时必须留空，其他角色的名字和外貌写进 prompt。"
                     ),
                 },
@@ -816,12 +837,12 @@ class ImageGenerationTool(FunctionTool[AstrAgentContext]):
                         "self = 机器人本人（含没指定对象的「拍张照」「来张自拍」「画个人像」）；"
                         "other = 指定了别的角色或别的人（哪怕只给了外貌描述、或要求画参考图里的人）；"
                         "none = 只画风景、物品、场景，明确不要人物。"
-                        "只在用户确实指机器人本人或完全没指对象时选 self，不要因为画面里有女孩就选 self。"
+                        "只在用户确实指机器人或完全没指对象时选 self，不要因为画面里有女孩就选 self。"
                     ),
                 },
                 "style": {
                     "type": "string",
-                    "description": "旧画风预设。非 NovelAI：普通新图沿用原来从库内画风自主选择的规则；用户点名库内画风时填对应档，需要照片级实拍质感时可填「写实照片」，「半写实」填「半写实插画」；库外画风如水彩时省略并由 prompt 描述。Q 版表情包及保留底图画风的编辑沿用原流程。NovelAI：用 artist_categories 主动选择美术方向；只有用户明确点名对应旧预设时才填 style，未指定则省略，避免额外套入不必要的固定画风。NAI 会将真人实拍转换成 ACG 表现。",
+                    "description": "旧画风预设。非 NovelAI：机器人普通新图沿用原来从库内画风自主选择的规则；用户点名库内画风时填对应档，需要照片级实拍质感时可填「写实照片」，「半写实」填「半写实插画」；库外画风如水彩时省略并由 prompt 描述。Q 版表情包及保留底图画风的编辑沿用原流程。NovelAI：用 artist_categories 主动选择美术方向；只有用户明确点名对应旧预设时才填 style，未指定则省略，避免额外套入不必要的固定画风。NAI 会将真人实拍转换成 ACG 表现。",
                     "enum": ["柔和 2.5D", "水光质感", "手绘厚涂", "半写实插画", "写实照片"],
                 },
             },
@@ -879,7 +900,72 @@ class ImageGenerationTool(FunctionTool[AstrAgentContext]):
         raw_user_message = getattr(probe_event, "message_str", "") or ""
         if not isinstance(raw_user_message, str):
             raw_user_message = str(raw_user_message)
+        persona_names, subject_error = resolve_persona_selection(
+            kwargs, plugin.config_manager.personas, prompt
+        )
+        if subject_error:
+            return subject_error
+        # The three personal camera presets must never cross the subject
+        # boundary, regardless of legacy input or planner availability.
+        restrict_personal_camera_presets(kwargs)
         if _is_novelai:
+            # The declared subject takes precedence even over old optional
+            # upstream facets, including the planner-disabled/fallback path.
+            if kwargs.get("subject") == "none":
+                kwargs.pop("artist_character_style", None)
+                kwargs.pop("artist_character_style_source", None)
+            _, canvas_error = detect_explicit_canvas_request(raw_user_message)
+            if canvas_error:
+                return f"❌ {canvas_error}"
+        # Stage planning before templates and canvas; no model override or image API call.
+        _is_gpt_image = is_gpt_image_adapter(_resolved_cfg, _model_setting)
+        gpt_operation = None
+        gpt_preserve_frame = False
+        if _is_gpt_image:
+            # Older runners may still supply NAI-only outfit fields. Translate
+            # them into ordinary references instead of silently dropping images.
+            legacy_outfits = normalize_string_items(kwargs.get("outfit_reference_images"))
+            legacy_outfit_context = normalize_tool_bool(kwargs.get("outfit_reference_from_context"))
+            if legacy_outfits:
+                kwargs["reference_images"] = list(dict.fromkeys([*normalize_string_items(kwargs.get("reference_images")), *legacy_outfits]))
+            if legacy_outfit_context:
+                kwargs["use_context_images"] = True
+            if legacy_outfits or legacy_outfit_context:
+                prompt += "\nUse the user-designated outfit reference only for the requested garment, not character identity."
+        planning_status = None
+        planning_reason = None
+        planning_brief = None
+        planning_framing = None
+        if _is_novelai or _is_gpt_image:
+            planner = ImagePlanner(plugin.config_manager)
+            plan = await planner.plan(
+                nai=_is_novelai, prompt=prompt, user_message=raw_user_message, arguments=kwargs
+            )
+            planning_status = "planned" if plan is not None else "fallback"
+            planning_reason = planner.failure_reason if plan is None else None
+            if plan is not None:
+                if _is_novelai:
+                    planning_brief = plan.get("visual_brief")
+                    planning_framing = plan.get("framing")
+                kwargs = merge_plan(kwargs, plan, nai=_is_novelai, user_message=raw_user_message)
+                restrict_personal_camera_presets(kwargs)
+                raw_aspect_ratio = kwargs.get("aspect_ratio")
+                raw_resolution = kwargs.get("resolution")
+                logger.info(f"{LOG} 图像规划完成 (adapter={'NAI' if _is_novelai else 'GPT Image'})")
+        if _is_gpt_image:
+            gpt_operation = resolve_gpt_operation(raw_user_message, kwargs, kwargs.get("gpt_operation"))
+            if gpt_operation == "edit":
+                kwargs["style"] = explicit_style(raw_user_message)
+                kwargs["preset"] = " ".join(name for name in normalize_name_items(kwargs.get("preset")) if name in raw_user_message) or None
+                edited_canvas, canvas_error = detect_explicit_canvas_request(raw_user_message)
+                gpt_preserve_frame = not canvas_error and not (
+                    edited_canvas.get("orientation") or edited_canvas.get("aspect_ratio")
+                    or parse_pixel_resolution(edited_canvas.get("resolution"))
+                )
+        if _is_novelai:
+            # Apply the same explicit-only rule when planning fails; never
+            # inject an old preset just because the upstream guessed one.
+            kwargs["style"] = explicit_style(raw_user_message)
             user_canvas_intent, user_canvas_error = detect_explicit_canvas_request(
                 raw_user_message
             )
@@ -918,14 +1004,6 @@ class ImageGenerationTool(FunctionTool[AstrAgentContext]):
         )
         if error:
             return f"❌ {error}"
-        # 先按 subject 判定本次要不要套用机器人自己的人设：
-        # 不把机器人自身的人设注入别的角色图。
-        persona_names, subject_error = resolve_persona_selection(
-            kwargs, plugin.config_manager.personas, prompt
-        )
-        if subject_error:
-            return subject_error
-
         persona_prompts, _, _, matched_personas, persona_images, error = (
             resolve_named_templates(
                 persona_names,
@@ -938,11 +1016,18 @@ class ImageGenerationTool(FunctionTool[AstrAgentContext]):
         if error:
             return f"❌ {error}"
         template_images = [*preset_images, *persona_images]
-        if plugin.config_manager.match_templates_in_prompt_body:
+        if _is_gpt_image and gpt_operation == "edit":
+            # The user image already contains the base character. Do not replay
+            # its default pose/style/identity descriptions or automatic images.
+            persona_prompts = []
+            template_images = list(preset_images)
+        if kwargs.get("avatar_references"):
+            kwargs["avatar_references"] = []
+        if plugin.config_manager.match_templates_in_prompt_body and not (_is_gpt_image and gpt_operation == "edit"):
             # subject=other/none 时绝不能扫正文人设：prompt_body_personas() 返回
-            # 全部人设，正文中命中人设名称时可能把其身份描述和参考图
+            # 全部人设，只要正文里出现「机器人」二字就会把机器人的身份描述和参考图
             # 注入到别人的角色图里——这正是 resolve_persona_selection 要防的。
-            # 预设照常扫描（他拍/自拍等拍摄方式与主角是谁无关）。
+            # 机器人专用拍摄预设同样受主体限制；表情包等其他预设照常扫描。
             _allow_body_persona = str(kwargs.get("subject") or "").strip().lower() == "self"
             (
                 prompt,
@@ -955,7 +1040,11 @@ class ImageGenerationTool(FunctionTool[AstrAgentContext]):
                 extra_template_images,
             ) = extract_templates_from_prompt(
                 prompt,
-                plugin.config_manager.prompt_body_presets(),
+                {
+                    name: item for name, item in plugin.config_manager.prompt_body_presets().items()
+                    if (planning_status != "planned" or name not in CAMERA_PRESETS)
+                    and (can_use_personal_camera_presets(kwargs) or name not in PERSONAL_CAMERA_PRESETS)
+                },
                 (
                     plugin.config_manager.prompt_body_personas()
                     if _allow_body_persona
@@ -1018,7 +1107,9 @@ class ImageGenerationTool(FunctionTool[AstrAgentContext]):
         if not prompt:
             return "❌ 请提供图片生成的提示词、预设或人设"
 
-        if any(k in prompt for k in ("3D", "写实照片", "厚涂", "水彩")) and "不要3D" not in prompt and "不要写实" not in prompt:
+        # Legacy GPT template cleanup is not a NAI rendering restriction.
+        # Keep native NAI 3D/NPR terms intact, including cleaner-disabled calls.
+        if not _is_novelai and not _is_gpt_image and any(k in prompt for k in ("3D", "写实照片", "厚涂", "水彩")) and "不要3D" not in prompt and "不要写实" not in prompt:
             prompt = prompt.replace("3D render, ", "", 1)
             prompt = prompt.replace("默认清晰描边、柔和赛璐璐平涂、清透配色；", "", 1)
             prompt += "  画风：按本次请求的指定画法执行，不要套用默认二次元平涂。"
@@ -1030,7 +1121,9 @@ class ImageGenerationTool(FunctionTool[AstrAgentContext]):
             any(k in pose_text for k in ("卧姿", "卧倒", "躺下", "躺着", "横躺", "卧在"))
             or ("躺" in pose_text and "躺赢" not in pose_text and "躺平" not in pose_text)
         )
-        if not is_prone and (is_side or is_general_lying):
+        # NAI handles support/occlusion in its own cleaner; do not append
+        # legacy Chinese pose boilerplate to native direct-pass prompts.
+        if not _is_novelai and not _is_gpt_image and not is_prone and (is_side or is_general_lying):
             prompt += "  【躺姿约束】承重部位自然贴合实际支撑面。"
             if is_side:
                 prompt += "远侧肢体按当前机位自然遮挡。"
@@ -1038,7 +1131,7 @@ class ImageGenerationTool(FunctionTool[AstrAgentContext]):
 
         # 旧模型画幅不可控，用软提示给方向；2.6 由尺寸参数控制，不重复。
         # The server-bound session model controls NAI-specific prompt and canvas handling.
-        if not _is_novelai and "2.6" not in _model_setting:
+        if not _is_novelai and not _is_gpt_image and "2.6" not in _model_setting:
             if any(k in prompt for k in ("横躺", "趴", "侧卧", "侧躺")):
                 prompt += "  构图：横向展开。"
             elif "全身" in prompt:
@@ -1054,16 +1147,7 @@ class ImageGenerationTool(FunctionTool[AstrAgentContext]):
             logger.warning(f"{LOG} 工具调用上下文缺少事件。上下文类型: {type(context)}")
             return "❌ 无法获取当前消息上下文"
 
-        raw_use_context_images = kwargs.get("use_context_images")
-        if isinstance(raw_use_context_images, str):
-            use_context_images = raw_use_context_images.strip().lower() in {
-                "1",
-                "true",
-                "yes",
-                "on",
-            }
-        else:
-            use_context_images = bool(raw_use_context_images)
+        use_context_images = normalize_tool_bool(kwargs.get("use_context_images"))
 
         reference_images = normalize_string_items(kwargs.get("reference_images"))
         context_references: list[str] = []
@@ -1093,16 +1177,7 @@ class ImageGenerationTool(FunctionTool[AstrAgentContext]):
                     logger.debug(
                         f"{LOG} 已从会话缓存取得 {len(cached_context_images)} 张参考图"
                     )
-        raw_outfit_from_context = kwargs.get("outfit_reference_from_context")
-        if isinstance(raw_outfit_from_context, str):
-            outfit_reference_from_context = raw_outfit_from_context.strip().lower() in {
-                "1",
-                "true",
-                "yes",
-                "on",
-            }
-        else:
-            outfit_reference_from_context = bool(raw_outfit_from_context)
+        outfit_reference_from_context = normalize_tool_bool(kwargs.get("outfit_reference_from_context"))
         if outfit_reference_from_context and not use_context_images:
             # Collect cached/recent chat images without treating them as normal
             # references. Current-message images are fetched inside
@@ -1124,17 +1199,26 @@ class ImageGenerationTool(FunctionTool[AstrAgentContext]):
             preset_prompts=preset_prompts,
             preset_names=matched_presets,
             extra_prompt=raw_prompt,
+            extra_prompt_source="upstream" if (_is_novelai or _is_gpt_image) else "user",
+            user_message=raw_user_message if (_is_novelai or _is_gpt_image) else None,
             style_preset=style_key,
             style_body=STYLE_INJECTIONS.get(style_key or ""),
+            extra_sources=([{"source": "art_direction", "text": planning_brief}] if _is_novelai and planning_brief else [])
+            + ([{"source": "composition_plan", "text": planning_framing}] if _is_novelai and planning_framing else []),
         )
         nai_clean_context = build_nai_clean_context(
             style_preset=style_key,
             locked_tags=collect_locked_tags(
                 persona_names=matched_personas,
                 personas=plugin.config_manager.personas,
-                fragments=[*persona_prompts, *preset_prompts, raw_prompt or ""],
+                fragments=[
+                    *persona_prompts, *preset_prompts,
+                    (raw_user_message if (_is_novelai or _is_gpt_image) else raw_prompt) or "",
+                ],
             ),
             sources=prompt_sources,
+            planning_status=planning_status,
+            planning_reason=planning_reason,
             artist_categories=kwargs.get("artist_categories") if _is_novelai else None,
             artist_primary_category=kwargs.get("artist_primary_category") if _is_novelai else None,
             artist_count=kwargs.get("artist_count") if _is_novelai else None,
@@ -1169,6 +1253,7 @@ class ImageGenerationTool(FunctionTool[AstrAgentContext]):
             outfit_reference_strength=kwargs.get("outfit_reference_strength", 1.0),
             outfit_reference_from_context=outfit_reference_from_context,
             nai_clean_context=nai_clean_context or None,
+            **({"gpt_operation": gpt_operation, "gpt_preserve_frame": gpt_preserve_frame} if _is_gpt_image else {}),
         )
 
 

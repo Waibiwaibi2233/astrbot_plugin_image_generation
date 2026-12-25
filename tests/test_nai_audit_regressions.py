@@ -1443,7 +1443,7 @@ class ContextAndEntryTests(unittest.TestCase):
         self.assertIn("A～O 共15类", prompt)
         self.assertIn("{{NAI_ARTIST_PLAN_RULES}}", prompt)
         self.assertIn("{{NAI_MAX_ARTISTS}}", prompt)
-        self.assertIn("上游负责类别选择，程序已经抽取本次候选", prompt)
+        self.assertIn("程序已经抽取本次候选", prompt)
         self.assertNotIn("所有画师类别 A～J", prompt)
         self.assertNotIn("非严谨二维动画，但仍在漫画风内", prompt)
         self.assertNotIn("0～3 位候选", prompt)
@@ -1472,7 +1472,7 @@ class ContextAndEntryTests(unittest.TestCase):
             "本节只负责在这些候选内按实际画面需要选择画师及权重。画师服务于创作意图，而非替代美术设计。",
             "画风相关的负面提示词应根据第 2 节的全局约束和本次实际选定的艺术方向动态生成，排斥与目标画风不相容或会造成视觉缺陷的表现。",
             "根据实际失败风险选择 photorealistic, realistic photography, live action, realistic human face, realistic skin pores, plastic skin, wax figure, uncanny face 等针对性描述。",
-            "当目标画风需要避免不必要的三维渲染倾向时，可以针对性使用 3d render、cgi 等负面标签。CG、厚涂、平涂、渐变、环境遮蔽、体积光影、强对比及材质反射等表现手法是否适用，由本次艺术方向决定。",
+            "仅当目标画风确实需要避免三维渲染时，可针对性使用 3d render、cgi 等负面标签。若目标是精细动漫 NPR 或其他风格化三维，保留 3d、3d (medium)、3d render、cgi、blender (medium) 等兼容媒介",
             "禁止在负面提示词中加入与正面画风相冲突的标签。",
             "{{NAI_ARTIST_PLAN_RULES}}",
             "smooth gradients、ambient occlusion、specular highlights、semi-realistic、soft 2.5D、refined material rendering 等均为可选视觉工具",
@@ -1541,7 +1541,7 @@ class ContextAndEntryTests(unittest.TestCase):
             section8_tail,
         )
         self.assertIn(
-            "精细二维商业游戏 CG：1.2::game cg, detailed illustration, refined anime illustration::",
+            "精细二维商业游戏 CG：game cg 仅为可选媒介",
             section8_tail,
         )
         self.assertIn(
@@ -1575,11 +1575,15 @@ class ContextAndEntryTests(unittest.TestCase):
             prompt,
         )
         self.assertIn(
-            "negative 由用户原有且与目标兼容的负面词，以及针对当前画面实际风险选择的质量、"
-            "结构、画风、构图、参考偏差与场景专项控制组成。无需在每次任务中覆盖全部模块。",
+            "negative 由与本轮目标兼容的初始负面词，以及针对当前画面实际风险选择的质量、"
+            "结构、画风、构图、参考偏差与场景专项控制组成。",
             prompt,
         )
         self.assertNotIn("negative = 用户原有负面词 +", prompt)
+        self.assertIn("全局配置不是本轮用户指定", prompt)
+        self.assertIn("natural body proportions", prompt)
+        self.assertIn("不补画不可见的身体", prompt)
+        self.assertIn("不将细长眼、闭眼", prompt)
 
     def test_character_reference_descriptions_match_api_caption(self):
         root = Path(__file__).resolve().parents[1]
@@ -2814,7 +2818,7 @@ class NaiCanvasPolicyTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_18_user_session_switch_and_llm_override_denied(self):
         nai="novelai/nai-diffusion-5-full"
-        gpt="example/gpt-image-2.5"
+        gpt="example/gpt-image-2.5-sunburst"
         for session, legacy, expected in ((nai,None,nai),(nai,gpt,nai),(None,nai,gpt),(gpt,nai,gpt)):
             with self.subTest(session=session, legacy=legacy):
                 result, captured = await self._call_tool(
@@ -2829,16 +2833,18 @@ class NaiCanvasPolicyTests(unittest.IsolatedAsyncioTestCase):
                     self.assertNotIn("构图：纵向取景",captured["prompt"])
                     self.assertNotIn("构图：横向展开",captured["prompt"])
                 else:
-                    self.assertIn("构图：纵向取景",captured["prompt"])
+                    self.assertNotIn("构图：纵向取景",captured["prompt"])
+                    self.assertIn("全身",captured["prompt"])
 
-    async def test_19_non_nai_legacy_fullbody_behavior_remains(self):
+    async def test_19_gpt_fullbody_intent_remains_without_boilerplate(self):
         result, captured = await self._call_tool(
             message="画她全身站着",
             prompt="全身",
-            global_model="example/gpt-image-2.5",
+            global_model="example/gpt-image-2.5-sunburst",
         )
         self.assertEqual(result, "captured")
-        self.assertIn("构图：纵向取景", captured["prompt"])
+        self.assertNotIn("构图：纵向取景", captured["prompt"])
+        self.assertIn("全身", captured["prompt"])
 
     def _creation_plugin(self):
         from astrbot_plugin_image_generation.main import ImageGenerationPlugin

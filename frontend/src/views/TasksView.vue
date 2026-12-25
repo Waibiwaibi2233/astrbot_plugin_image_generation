@@ -230,6 +230,10 @@
               <div class="detail-note">{{ t("detail.cleanedPromptEmpty", "未清洗或已回退原文") }}</div>
             </div>
 
+          <div v-if="detail.image_planning" class="prompt-block">
+            <div class="prompt-label">{{ t("detail.imagePlanning", "美术规划") }}</div>
+            <div class="prompt-text">{{ detail.image_planning.status === "planned" ? t("detail.planningDone", "已完成规划") : t("detail.planningFallback", "规划未成功，沿用兼容参数") }}{{ detail.image_planning.reason ? "（" + detail.image_planning.reason + "）" : "" }}{{ detail.image_planning.style ? " · " + detail.image_planning.style : "" }}</div>
+          </div>
           <div v-if="detail.nai_clean_status" class="prompt-block">
             <div class="prompt-label">{{ t("detail.naiNegativePrompt", "NAI 最终负向提示词") }}</div>
             <div v-if="negativePromptText" class="prompt-text">{{ negativeExpanded ? negativePromptText : negativePromptPreview }}</div>
@@ -245,7 +249,7 @@
           </div>
           <div v-if="detail.nai_artist_summary" class="prompt-block">
             <div class="prompt-label">{{ t("detail.naiArtistPlan", "NAI 画师选择") }}</div>
-            <div class="prompt-text">{{ detail.nai_artist_summary.selection_mode === "disabled" ? t("detail.naiNoNewArtists", "不新增画师") : detail.nai_artist_summary.selection_mode === "fallback" ? t("detail.naiPoolFallback", "全库回退（未提交有效类别）") : (detail.nai_artist_summary.categories.map(g => g.id).join(" / ") || "—") }} · {{ t("detail.naiPrimary", "主类") }} {{ detail.nai_artist_summary.primary_category || "—" }} · {{ t("detail.naiCandidates", "候选") }} {{ detail.nai_artist_summary.candidate_count }}</div>
+            <div class="prompt-text">{{ detail.nai_artist_summary.selection_mode === "disabled" ? t("detail.naiNoNewArtists", "不新增画师") : detail.nai_artist_summary.selection_mode === "fallback" ? t("detail.naiPoolFallback", "全库回退（无有效类别计划）") : (detail.nai_artist_summary.categories.map(g => g.id).join(" / ") || "—") }} · {{ t("detail.naiPrimary", "主类") }} {{ detail.nai_artist_summary.primary_category || "—" }} · {{ t("detail.naiCandidates", "候选") }} {{ detail.nai_artist_summary.candidate_count }}</div>
             <div class="detail-note">{{ t("detail.naiCharacterStyle", "人物视觉偏好") }}：{{ Object.entries(detail.nai_artist_summary.character_style || {}).map(([key, values]) => key + ": " + values.join(" / ")).join(" · ") || t("detail.naiCharacterNone", "无有效偏好") }}<span v-if="detail.nai_artist_summary.character_style_source"> ({{ detail.nai_artist_summary.character_style_source }})</span></div>
             <div class="detail-note">{{ t("detail.naiSelected", "最终画师") }}：{{ detail.nai_artist_summary.selected_artists.join(", ") || "—" }}</div>
           </div>

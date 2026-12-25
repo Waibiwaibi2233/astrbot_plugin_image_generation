@@ -430,7 +430,7 @@
             >
               <v-textarea
                 v-model="editor.lockedTags"
-                placeholder="例如：银色短发&#10;眼镜&#10;红色发饰"
+                placeholder="例如：指定发型&#10;眼睛颜色&#10;独特配饰"
                 rows="3"
                 auto-grow
                 variant="outlined"

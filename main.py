@@ -42,6 +42,11 @@ from .core.generation.options import (
     parse_generation_options,
     split_gif_prompt_option,
 )
+from .core.generation.gpt_image_context import (
+    attach_reference_guidance, is_gpt_image_adapter, nearest_gpt_aspect,
+    resolve_gpt_operation, single_user_input_index, user_reference_count,
+)
+from .core.shared.constants import SUPPORTED_ASPECT_RATIOS
 from .core.generation.quoted_text import collect_quoted_text, has_quoted_text_source
 from .core.generation.reference_collector import (
     ReferenceImageFetchError,
@@ -310,7 +315,7 @@ class ImageGenerationPlugin(CommandHandlerMixin, Star):
         self._apply_nai_artist_tool_contract(event, req)
 
     def _apply_nai_artist_tool_contract(self, event: AstrMessageEvent, req: ProviderRequest) -> None:
-        """Advertise the server-selected adapter; require artist decisions only for NAI.
+        """Advertise the server-selected adapter and delegate art planning to the plugin.
 
         AstrBot builds the request ToolSet before on_llm_request. Clone the
         tool/schema, never mutate shared registrations or other sessions.
@@ -322,35 +327,84 @@ class ImageGenerationPlugin(CommandHandlerMixin, Star):
         if not isinstance(tools, list):
             return
         try:
-            _, config = self.resolve_session_model(event.unified_msg_origin)
+            model_key, config = self.resolve_session_model(event.unified_msg_origin)
         except Exception:
             return
         adapter_type = getattr(config, "type", None)
         if adapter_type is None:
             return
         is_nai = adapter_type == AdapterType.NOVELAI
+        is_gpt_image = "gpt-image" in str(model_key).lower() and adapter_type in (AdapterType.OPENAI, AdapterType.OPENAI_CHAT)
         for index, tool in enumerate(tools):
             if not isinstance(tool, ImageGenerationTool) or not getattr(tool, "active", True):
                 continue
             params = copy.deepcopy(tool.parameters)
-            fields = ("artist_categories", "artist_character_style", "artist_character_style_source")
+            fields = ("artist_categories", "artist_primary_category", "artist_character_style", "artist_character_style_source")
+            if is_gpt_image:
+                fields += ("artist_count", "outfit_reference_images", "outfit_reference_from_context",
+                           "outfit_reference_strength", "reference_mode")
+            # The planner owns these decisions. Keep legacy runtime arguments
+            # compatible, but do not burden the upstream model with them.
+            for field in fields:
+                params.get("properties", {}).pop(field, None)
+            params["required"] = [k for k in params.get("required", []) if k not in fields]
             if is_nai:
-                if not all(field in params.get("properties", {}) for field in fields):
-                    return
-                params["required"] = list(dict.fromkeys([*params.get("required", []), *fields]))
                 mode_notice = (
-                    "【当前会话生图适配器为 NovelAI】模型已由会话配置确定，"
-                    "按 NAI 美术类别及人物视觉偏好规则提交选择；不得切换模型。"
+                    "【当前会话生图适配器为 NovelAI】插件自主规划拍法、画幅及美术方向、人物视觉偏好。"
+                    "除非用户明确提出，不需要填写画风、预设、画幅。画面描述以用户意图及必要可见内容为主，不堆通用质量、材质或光效套词。不得切换模型。"
                 )
             else:
-                # GPT Image and other adapters keep their original required fields.
                 mode_notice = (
-                    "【当前会话生图适配器非 NovelAI】按当前模型的原有规则生图，"
-                    "不需要填写 NAI 专用美术类别及人物视觉偏好；不得切换模型。"
+                    "【当前会话生图适配器非 NovelAI】GPT Image 自动规划拍法、画幅和画风；"
+                    "其他模型按原规则。不得切换模型。"
+                )
+            if is_nai or is_gpt_image:
+                for name in ("preset", "aspect_ratio", "style"):
+                    if name in params.get("properties", {}):
+                        params["properties"][name]["description"] = {
+                            "preset": "可选，仅用户明确指定的已配置预设；插件自动规划拍法。多个名称以空格隔开。",
+                            "aspect_ratio": "可选，用户明确要求的画幅；未指定由插件自动规划。不得与 resolution 冲突。",
+                            "style": "可选，用户明确要求的库内画风档位；未指定由插件自动规划，库外画风写在 prompt。",
+                        }[name]
+            if is_nai:
+                if "subject" in params.get("properties", {}):
+                    params["properties"]["subject"]["description"] += (
+                        " 泛指一个女孩、大姐姐、成年女生等普通新角色为 other；只有明确要机器人本人或向机器人索要其本人照片才选 self。 "
+                    )
+                params["properties"]["prompt"]["description"] = (
+                    "自然语言忠实传达主体、动作、明确人物设定、场景和用户要求。简短需求可直接用用户原话或等义短句；仅补理解画面、承接明确上下文所必需的信息。未指定角色造型、服装、配色、镜头、光照、配饰及背景道具由插件自主设计，不预先填充；"
+                    "用户指定画风、光影、材质或原生标签时忠实保留，未指定的美术表现由插件规划和清洗器完成。不要机械套用游戏CG、2.5D、"
+                    "精致插画、电影光、画质词串或画师组合；一般高清要求不等于指定媒介。不改变用户核心意图。仅明确GIF时追加 gif。"
+                )
+            if is_gpt_image:
+                # Plain-language visual brief, inspired by the public Image
+                # Prompting guide. This contract works even with cleaner off.
+                params["properties"]["prompt"]["description"] = (
+                    "用自然语言描写本次需要的画面：主体和动作、取景构图、场景、画风、配色光照材质以及必要限制。"
+                    "简单需求可补合理而有用的可见细节，详细需求保留原设定与文案，不堆质量套词。"
+                    "指定画内文字用引号保留原文、位置与排版。参考图按聊天图顺序及显式 URL 顺序称呼用户参考图1/2，"
+                    "区分身份、服装、姿势、画风、构图和待编辑底图，不假装看过不可见图片；"
+                    "局部改图先说明改什么，再说明要保持的属性，不为改图重新设计全画面。"
+                    "仅明确 GIF 时使用 gif 后缀。"
+                )
+                params["properties"]["use_context_images"]["description"] = (
+                    "普通参考图与底图都使用该字段获取聊天图片。用户要修改已有聊天图或以聊天图参考身份、服装、姿势、风格、构图时填 true；"
+                    "新绘制且无聊天图参考填 false。用途写入 prompt。"
+                )
+                params["properties"]["reference_images"]["description"] = (
+                    "可选，显式 URL 参考图，顺序与 prompt 描述一致；仅传本次必要素材。"
+                    "GPT Image 的服装参考使用普通参考图，并在 prompt 说明只参考服装，不填 NovelAI 专属参数。"
                 )
             replacement = copy.copy(tool)
             replacement.parameters = params
-            replacement.description = mode_notice + tool.description
+            replacement.description = mode_notice + (
+                "生成或编辑用户所需图像。按本次主角选择 subject：self 为机器人本人（或泛指给机器人拍照），"
+                "other 为其他人物，none 为无人物；只有 self 套用机器人人设。"
+                "把视觉意图写成自然语言，不需要强行填旧画风、拍法或画幅。修改已有聊天图时实际取图，"
+                "区分新图借鉴参考、局部编辑和多图合成。普通参考图可用于人物、服装、姿势、画风或构图，"
+                "每张图用途由 prompt 说明。禁止自行切换模型。"
+                if is_gpt_image else tool.description
+            )
             request_toolset = copy.copy(toolset)
             request_toolset.tools = list(tools)
             request_toolset.tools[index] = replacement
@@ -809,8 +863,7 @@ class ImageGenerationPlugin(CommandHandlerMixin, Star):
                     generator=gen,
                     existing_result_paths=prev_paths,
                     existing_result_count=prev_count,
-                    # The assembled prompt and reference images are persisted.
-                    # Do not guess persona identity from a display summary.
+                    # Do not infer persona identity from a display summary.
                     personas=[],
                     requested_reference_mode=rec.requested_reference_mode,
                     outfit_reference_count=rec.outfit_reference_count,
@@ -1312,6 +1365,8 @@ class ImageGenerationPlugin(CommandHandlerMixin, Star):
         task_id = new_task_id()
         try:
             images_data: list[ImageData] | None = None
+            gpt_image = is_gpt_image_adapter(getattr(session_generator, "adapter_config", None), session_model_key)
+            gpt_reference_map: list[dict[str, Any]] = []
             if (
                 session_generator.adapter.get_capabilities()
                 & ImageCapability.IMAGE_TO_IMAGE
@@ -1327,6 +1382,7 @@ class ImageGenerationPlugin(CommandHandlerMixin, Star):
                         event,
                         template_images,
                         task_id=task_id,
+                        **({"reference_map_out": gpt_reference_map} if gpt_image else {}),
                     )
                 except ReferenceImageFetchError as exc:
                     logger.warning(
@@ -1357,6 +1413,14 @@ class ImageGenerationPlugin(CommandHandlerMixin, Star):
                 image_count=len(images_data or []),
                 reference_mode=command_reference_mode,
             )
+
+            if gpt_image and gpt_reference_map:
+                operation = resolve_gpt_operation(raw_prompt, {}, actual_user_images=user_reference_count(gpt_reference_map))
+                prompt, prompt_clean_context = attach_reference_guidance(prompt, prompt_clean_context, gpt_reference_map, operation)
+                if operation == "edit" and not is_explicit_size(options.aspect_ratio):
+                    base_index = single_user_input_index(gpt_reference_map)
+                    if base_index is not None and images_data:
+                        aspect_ratio = nearest_gpt_aspect(images_data[base_index-1], SUPPORTED_ASPECT_RATIOS) or aspect_ratio
 
             self.create_generation_task(
                 task_id=task_id,

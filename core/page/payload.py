@@ -278,6 +278,13 @@ class PagePayloadMixin:
         if include_detail:
             payload["prompt"] = record.prompt or record.prompt_summary or ""
             payload["cleaned_prompt"] = record.cleaned_prompt or ""
+            planning_context = getattr(record, "nai_clean_context", {}) or {}
+            if isinstance(planning_context, dict) and planning_context.get("planning_status") in ("planned", "fallback"):
+                payload["image_planning"] = {
+                    "status": planning_context["planning_status"],
+                    "reason": planning_context.get("planning_reason", ""),
+                    "style": planning_context.get("style_preset", ""),
+                }
             nai_status = str(getattr(record, "nai_clean_status", "") or "")
             # Historical task creation sets "pending" for all adapters. A
             # pending marker alone is not proof of a NovelAI task.

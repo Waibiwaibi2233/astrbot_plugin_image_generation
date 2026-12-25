@@ -13,7 +13,7 @@ from astrbot_plugin_image_generation.core.shared.types import AdapterType
 
 
 class ArtistContract(unittest.TestCase):
-    def test_request_schema_is_required_for_nai_only(self):
+    def test_request_schema_delegates_planning_for_nai_and_gpt(self):
         registered = ImageGenerationTool(plugin=NS())
         other = FunctionTool(name="other", description="fixture", parameters={"type":"object", "properties":{}})
         shared = ToolSet(tools=[registered,other])
@@ -28,7 +28,9 @@ class ArtistContract(unittest.TestCase):
         self.assertNotIn("当前会话生图适配器为 NovelAI",registered.description)
         self.assertIs(req.func_tool.tools[1],other)
         schema=next(item["function"]["parameters"] for item in req.func_tool.openai_schema() if item["function"]["name"]=="generate_image")
-        self.assertEqual(set(schema["required"]), {"subject","artist_categories","artist_character_style","artist_character_style_source"})
+        self.assertEqual(set(schema["required"]), {"subject"})
+        self.assertNotIn("artist_categories",schema["properties"])
+        self.assertNotIn("artist_character_style",schema["properties"])
         self.assertNotIn("model",schema["properties"])
         self.assertEqual(registered.parameters,original)
         self.assertEqual(shared.tools[0].parameters,original)
@@ -37,7 +39,8 @@ class ArtistContract(unittest.TestCase):
         gpt_model=NS(resolve_session_model=lambda _: ("openai/gpt-image",NS(type=AdapterType.OPENAI)))
         ImageGenerationPlugin._apply_nai_artist_tool_contract(gpt_model,NS(unified_msg_origin="test"),gpt)
         self.assertIsNot(gpt.func_tool,shared)
-        self.assertEqual(gpt.func_tool.tools[0].parameters,original)
+        self.assertNotIn("artist_categories",gpt.func_tool.tools[0].parameters["properties"])
+        self.assertIn("插件自动规划",gpt.func_tool.tools[0].parameters["properties"]["style"]["description"])
         self.assertIn("当前会话生图适配器非 NovelAI",gpt.func_tool.tools[0].description)
         self.assertEqual(gpt.func_tool.tools[0].parameters["required"],["subject"])
         self.assertNotIn("model",gpt.func_tool.tools[0].parameters["properties"])

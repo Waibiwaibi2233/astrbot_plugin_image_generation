@@ -11,6 +11,10 @@ from astrbot.api import logger
 
 from ..shared.logging import log_prefix, mask_sensitive, safe_log_text, safe_log_url
 from ..shared.types import AdapterType, ImageCapability, ImageData
+from .gpt_image_context import (
+    actual_reference_map, is_gpt_image_adapter,
+    reference_source, template_reference_source,
+)
 
 if TYPE_CHECKING:
     from astrbot.api.event import AstrMessageEvent
@@ -88,15 +92,13 @@ def merge_reference_images_by_priority(
     return [*kept_normal, *outfit], len(outfit)
 
 
-def filter_template_images_for_adapter(
-    template_images: list[tuple[str, str]],
-    *,
-    personas: list[str] | None,
-    generator: Any,
+def filter_template_images_for_adapter(template_images: list[tuple[str, str]], *,
+    personas: list[str] | None, generator: Any, gpt_operation: str | None = None,
 ) -> list[tuple[str, str]]:
-    """Keep all configured reference images; no identity-specific file filtering."""
+    """Retain all configured references; focused GPT edits skip persona-only defaults."""
+    if gpt_operation == "edit" and is_gpt_image_adapter(getattr(generator,"adapter_config", None)):
+        return [(label, ref) for label, ref in template_images if not str(label).startswith("人设「")]
     return template_images
-
 
 # Reference sources stay in separate collectors. Add a source only in the
 # collector that already owns it; do not merge these rules behind switches.
@@ -243,6 +245,19 @@ def resolve_avatar_user_id(event: Any, ref: str) -> str | None:
     return None
 
 
+def finalize_reference_images(
+    images: list[ImageData],
+    sources: list[dict[str, Any]],
+    *,
+    reference_map_out: list[dict[str, Any]] | None = None,
+    task_id: str | None = None,
+    log_context: str = "Reference",
+) -> list[ImageData]:
+    if reference_map_out is not None:
+        reference_map_out.extend(actual_reference_map([ensure_image_data(img) for img in images], sources))
+    return deduplicate_reference_images(images, task_id=task_id, log_context=log_context)
+
+
 def deduplicate_reference_images(
     images_data: list[ImageData],
     *,
@@ -357,6 +372,7 @@ async def collect_command_reference_images(
     template_images: list[tuple[str, str]],
     *,
     task_id: str,
+    reference_map_out: list[dict[str, Any]] | None = None,
 ) -> list[ImageData]:
     """Collect command template and message reference images."""
     workspace_dir = image_processor.workspace_dir_for_origin(
@@ -380,10 +396,11 @@ async def collect_command_reference_images(
             f"实际 {len(event_images)} 张"
         )
     images_data.extend(event_images)
-    return deduplicate_reference_images(
-        images_data,
-        task_id=task_id,
-        log_context="Task",
+    sources = [template_reference_source(label) for label, _ in template_images]
+    sources.extend(reference_source("command", i) for i in range(1, len(event_images)+1))
+    return finalize_reference_images(
+        images_data, sources, reference_map_out=reference_map_out,
+        task_id=task_id, log_context="Task",
     )
 
 
@@ -399,6 +416,7 @@ async def collect_tool_reference_images(
     avatar_references: Any = None,
     template_images: list[tuple[str, str]] | None = None,
     task_id: str | None = None,
+    reference_map_out: list[dict[str, Any]] | None = None,
 ) -> list[ImageData]:
     """Collect LLM tool message, template, URL/path, and avatar reference images."""
     task_log = log_prefix("LLMTool", task_id) if task_id else LOG
@@ -413,6 +431,7 @@ async def collect_tool_reference_images(
         return []
 
     images_data: list[ImageData] = []
+    reference_sources: list[dict[str, Any]] = []
     avatar_user_ids: set[str] = set()
     workspace_dir = image_processor.workspace_dir_for_origin(
         getattr(event, "unified_msg_origin", None)
@@ -449,28 +468,22 @@ async def collect_tool_reference_images(
             raise ContextReferenceImageNotFoundError
 
     if template_images:
-        images_data.extend(
-            await collect_reference_images_from_templates(
-                image_processor,
-                template_images,
-                task_id=task_id,
-                log_context="LLMTool",
-                workspace_dir=workspace_dir,
-            )
+        template_data = await collect_reference_images_from_templates(
+            image_processor, template_images, task_id=task_id,
+            log_context="LLMTool", workspace_dir=workspace_dir,
         )
+        images_data.extend(template_data)
+        reference_sources.extend(template_reference_source(label) for label, _ in template_images)
 
     images_data.extend(context_source_images)
+    reference_sources.extend(reference_source("context", i) for i in range(1, len(context_source_images)+1))
 
-    images_data.extend(
-        await download_reference_images(
-            image_processor,
-            reference_images,
-            reference_label="显式",
-            task_id=task_id,
-            log_context="LLMTool",
-            workspace_dir=workspace_dir,
-        )
+    explicit_data = await download_reference_images(
+        image_processor, reference_images, reference_label="显式",
+        task_id=task_id, log_context="LLMTool", workspace_dir=workspace_dir,
     )
+    images_data.extend(explicit_data)
+    reference_sources.extend(reference_source("explicit", i) for i in range(1, len(explicit_data)+1))
 
     avatar_failures: list[str] = []
     for ref in normalize_string_items(avatar_references):
@@ -480,6 +493,7 @@ async def collect_tool_reference_images(
         avatar_user_ids.add(user_id)
         if avatar_data := await image_processor.get_avatar(user_id):
             images_data.append(ImageData(data=avatar_data, mime_type="image/jpeg"))
+            reference_sources.append(reference_source("avatar"))
             logger.debug(
                 f"{task_log} 已添加 {mask_sensitive(user_id)} 的头像作为参考图"
             )
@@ -491,8 +505,7 @@ async def collect_tool_reference_images(
             avatar_failures,
         )
 
-    return deduplicate_reference_images(
-        images_data,
-        task_id=task_id,
-        log_context="LLMTool",
+    return finalize_reference_images(
+        images_data, reference_sources, reference_map_out=reference_map_out,
+        task_id=task_id, log_context="LLMTool",
     )

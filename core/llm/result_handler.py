@@ -61,6 +61,7 @@ IMAGE_GENERATION_TASK_WOKE_SYSTEM_PROMPT = (
     "- Do not copy, repeat, or paraphrase captions already sent earlier in the "
     "conversation history; they were written for other images. Write fresh "
     "wording for this image.\n"
+    "- Do not infer that a depicted person is the assistant from resemblance or prior chat. Use the current task identity and user request.\n"
     "# IMAGE GENERATION TASK CONTEXT\n"
     "The completed task payload is provided in the user message."
 )

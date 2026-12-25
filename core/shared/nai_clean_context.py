@@ -49,6 +49,8 @@ def build_prompt_sources(
     preset_prompts: list[str] | None = None,
     preset_names: list[str] | None = None,
     extra_prompt: str | None = None,
+    extra_prompt_source: str = "user",
+    user_message: str | None = None,
     style_preset: str | None = None,
     style_body: str | None = None,
     extra_sources: list[dict[str, Any]] | None = None,
@@ -58,6 +60,9 @@ def build_prompt_sources(
     Names are attached only when the plugin already has an aligned name for
     that fragment. No priority is invented: the source order mirrors
     ``build_generation_prompt`` (persona -> preset -> user prompt -> style).
+    The NAI LLM tool labels its assembled description "upstream", appending
+    the original current-user message separately as intent metadata only.
+    Direct command/API submissions retain the existing "user" source.
     """
     sources: list[dict[str, Any]] = []
 
@@ -83,7 +88,11 @@ def build_prompt_sources(
     extra = _text(extra_prompt)
     if extra:
         sources.append(
-            {"source": "user", "text": extra, "order": len(sources) + 1}
+            {
+                "source": "upstream" if extra_prompt_source == "upstream" else "user",
+                "text": extra,
+                "order": len(sources) + 1,
+            }
         )
     style = _text(style_preset, limit=200)
     body = _text(style_body)
@@ -95,6 +104,11 @@ def build_prompt_sources(
                 "text": body,
                 "order": len(sources) + 1,
             }
+        )
+    original = _text(user_message)
+    if original:
+        sources.append(
+            {"source": "user_message", "text": original, "order": len(sources) + 1}
         )
     if isinstance(extra_sources, (list, tuple)):
         for raw in extra_sources:
@@ -116,7 +130,7 @@ _PRESERVED_FEATURE_PATTERNS = (
 def extract_locked_tags(fragments: list[str] | tuple[str, ...] | None) -> list[str]:
     """Extract only explicitly marked preserved character features.
 
-    Existing templates sometimes say e.g. "保留银色短发、眼镜和红色发饰等核心
+    Existing templates sometimes say e.g. "保留指定发型、眼睛和独特配饰等核心
     识别特征". Only such explicit wording is used; identity prose without a
     clear lock/preserve marker is not turned into invented tags.
     """
@@ -288,9 +302,15 @@ def build_nai_clean_context(
     artist_character_style: Any = None,
     artist_character_style_source: Any = None,
     artist_plan: Any = None,
+    planning_status: Any = None,
+    planning_reason: Any = None,
 ) -> dict[str, Any]:
     """Normalize optional cleaner fields; omit missing/empty/unsupported data."""
     context: dict[str, Any] = {}
+    if planning_status in ("planned", "fallback"):
+        context["planning_status"] = planning_status
+        if planning_status == "fallback" and planning_reason in ("unknown", "disabled", "unconfigured", "http_error", "invalid_plan", "request_error"):
+            context["planning_reason"] = planning_reason
     style = _text(style_preset, limit=200)
     if style:
         context["style_preset"] = style
@@ -358,6 +378,17 @@ def add_reference_metadata(
     )
     if references:
         updated["references"] = references
+        # Reference images supply identity rather than the planner's guessed
+        # face. Do not carry inferred appearance matching into a fresh plan.
+        # Outfit-only references do not determine identity. A persisted plan
+        # is a task snapshot, so recovery must not alter or redraw it.
+        if (
+            updated.get("artist_plan") is None
+            and any(item["type"] in ("character", "img2img_source") for item in references)
+            and normalize_character_style_source(updated.get("artist_character_style_source")) == "inferred"
+        ):
+            updated.pop("artist_character_style", None)
+            updated.pop("artist_character_style_source", None)
     else:
         updated.pop("references", None)
     return build_nai_clean_context(
@@ -371,6 +402,8 @@ def add_reference_metadata(
         artist_character_style=updated.get("artist_character_style"),
         artist_character_style_source=updated.get("artist_character_style_source"),
         artist_plan=updated.get("artist_plan"),
+        planning_status=updated.get("planning_status"),
+        planning_reason=updated.get("planning_reason"),
     )
 
 

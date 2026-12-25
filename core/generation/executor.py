@@ -18,8 +18,13 @@ from ..formatting.result import (
 from ..shared.constants import UNSPECIFIED_OPTION
 from ..shared.logging import log_prefix, safe_log_error_body, safe_log_text
 from ..shared.model_family import model_family_for
-from ..shared.nai_artist_pool import make_artist_plan, recent_artists, validate_artist_plan
+from ..shared.nai_artist_pool import (
+    make_artist_plan, neutralize_unstable_artist_weights, recent_artists, validate_artist_plan,
+)
 from ..shared.nai_clean_context import add_reference_metadata
+from .gpt_image_context import (
+    append_reference_guidance, is_gpt_image_adapter, remove_reference_guidance,
+)
 from ..shared.nai_reference import normalize_outfit_strength
 from ..shared.nai_sampling import novelai_sampling_settings
 from ..shared.resolution import (
@@ -584,6 +589,16 @@ class GenerationExecutor:
                     ):
                         return
                     clean_exception = ""
+                    # The adapter's global UC is a baseline, not an explicit
+                    # negative instruction from the current message. Preserve
+                    # the existing negative field and identify its provenance.
+                    cleaner_sources = list((clean_context or {}).get("sources") or [])
+                    if original_negative.strip():
+                        cleaner_sources.append({
+                            "source": "configured_negative",
+                            "text": original_negative,
+                            "order": len(cleaner_sources) + 1,
+                        })
                     try:
                         nai_cleaned = await self.nai_prompt_cleaner.clean(
                             prompt,
@@ -592,7 +607,7 @@ class GenerationExecutor:
                             style_preset=(clean_context or {}).get("style_preset"),
                             locked_tags=(clean_context or {}).get("locked_tags"),
                             references=(clean_context or {}).get("references"),
-                            sources=(clean_context or {}).get("sources"),
+                            sources=cleaner_sources,
                             target_canvas=resolved_target_canvas,
                             artist_plan=artist_plan,
                         )
@@ -661,11 +676,31 @@ class GenerationExecutor:
                         "[ImageGen] NAI 提示词清洗器已显式停用，原生提示词直通"
                     )
         else:
-            cleaned_prompt = await self.prompt_cleaner.clean(prompt, unified_msg_origin)
+            gpt_image = is_gpt_image_adapter(adapter_config)
+            reference_guidance = ""
+            if gpt_image:
+                sources = list((nai_clean_context or {}).get("sources") or [])
+                reference_guidance = next(
+                    (str(s.get("text") or "") for s in sources
+                     if isinstance(s, dict) and s.get("source") == "gpt_reference_map"),
+                    "",
+                )
+                cleaned_prompt = await self.prompt_cleaner.clean(
+                    remove_reference_guidance(prompt, reference_guidance), unified_msg_origin,
+                    gpt_image=True, sources=sources,
+                )
+            else:
+                cleaned_prompt = await self.prompt_cleaner.clean(prompt, unified_msg_origin)
             if cleaned_prompt:
                 logger.info("[ImageGen] 提示词清洗器已整理最终提示词")
+                if gpt_image:
+                    cleaned_prompt = append_reference_guidance(cleaned_prompt, reference_guidance)
                 self.task_manager.set_generation_task_cleaned_prompt(task_id, cleaned_prompt)
                 prompt = cleaned_prompt
+            elif gpt_image:
+                # Cleaner-disabled and fallback paths retain the exact actual
+                # reference-number mapping, without any new model request.
+                prompt = append_reference_guidance(prompt, reference_guidance)
 
         if adapter_type == AdapterType.NOVELAI:
             # Persist before any paid request. A resume of an in-flight task
@@ -675,11 +710,20 @@ class GenerationExecutor:
             last_record = self._get_task_record(task_id)
             nai_meta = dict(getattr(last_record, "nai_cleaner_meta", {}) or {})
             nai_meta["sampling"] = novelai_sampling_settings()
+            guarded_prompt = neutralize_unstable_artist_weights(prompt)
+            weight_guard_changes = {}
+            if guarded_prompt != prompt:
+                prompt = guarded_prompt
+                weight_guard_changes["cleaned_prompt"] = prompt
+                nai_meta["artist_weight_guard"] = True
+                logger.info("[ImageGen] NAI 已中和已实测不稳定的画师权重")
+
             if not await _persist_nai_state_or_fail(
                 "记录已发起生图请求",
                 nai_generation_attempted=True,
                 nai_cleaner_meta=nai_meta,
                 cleaned_negative_prompt=str(negative_prompt or ""),
+                **weight_guard_changes,
             ):
                 return
 

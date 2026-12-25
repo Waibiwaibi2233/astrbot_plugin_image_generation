@@ -19,7 +19,7 @@ CHARACTER_FACETS = {
     "presentation": ("cute", "gentle", "cool", "elegant", "cartoon", "neutral"),
 }
 # Delimiters used in NAI prompt syntax; artist names may contain parentheses.
-_ARTIST_RE = re.compile(r"(?<![\w])artist:[^,\n\r:{}\[\]|]+", re.IGNORECASE)
+_ARTIST_RE = re.compile(r"(?<![A-Za-z0-9_])artist:[^,，。；！？、\n\r:{}\[\]|]+", re.IGNORECASE)
 HISTORY_TASKS = 5
 MAX_ARTISTS = 8
 ARTIST_PLAN_MARKER = "{{NAI_ARTIST_PLAN_RULES}}"
@@ -178,6 +178,98 @@ def _key(tag: str) -> str:
     return " ".join(tag.strip().casefold().split())
 
 
+# Optional artist stability exceptions; the community build ships no private rules.
+UNWEIGHTED_ARTIST_TAGS: frozenset[str] = frozenset()
+_EMPHASIS_TOKENS = re.compile(r"\\.|::|[{}\[\]|]")
+
+
+def _weight_group_spans(text: str) -> list[tuple[int, int, int, int, str, str]]:
+    """Find balanced numerical and bracket groups without interpreting tag text."""
+    stack: list[tuple[int, int, str]] = []
+    groups = []
+    for match in _EMPHASIS_TOKENS.finditer(text):
+        value = match.group()
+        if value.startswith("\\"):
+            continue
+        if value == "|":
+            stack.clear()
+        elif value == "::":
+            prefix = re.search(r"[^\s,{}\[\]:|]+$", text[:match.start()])
+            weight = prefix.group() if prefix else ""
+            if _WEIGHT_RE.fullmatch(weight):
+                stack.append((prefix.start(), match.end(), "number"))
+            else:
+                # A bare :: resets all emphasis. Only rewrite a normally
+                # closed numerical group; do not invent semantics for malformed
+                # or mixed-reset syntax.
+                if stack and stack[-1][2] == "number":
+                    start, body, _ = stack[-1]
+                    groups.append((start, body, match.start(), match.end(),
+                                   text[start:body], "::"))
+                stack.clear()
+        elif value in "{[":
+            stack.append((match.start(), match.end(), value))
+        elif stack and stack[-1][2] == ("{" if value == "}" else "["):
+            start, body, _ = stack.pop()
+            groups.append((start, body, match.start(), match.end(), text[start:body], value))
+    return groups
+
+
+def neutralize_unstable_artist_weights(prompt: str) -> str:
+    """Neutralize named artist emphasis only, preserving other tag weights.
+
+    For example 1.1::artist:x, artist:example guarded artist, hair:: becomes
+    1.1::artist:x::, artist:example guarded artist, 1.1::hair::. Literal Text: and
+    explicit zero/negative numeric emphasis are never altered. The raw
+    malformed prompt is left intact rather than guessing its grammar.
+    """
+    original_visual = visual_prompt(prompt)
+    if not (UNWEIGHTED_ARTIST_TAGS & {_key(t) for t in extract_artist_tags(original_visual)}):
+        return prompt
+    if validate_prompt_emphasis(original_visual):
+        return prompt
+    visual = original_visual
+    # Each successful rewrite removes at least one enclosing weight operator
+    # from a protected tag. Re-scan from innermost to outermost for nesting.
+    while True:
+        changed = False
+        groups = _weight_group_spans(visual)
+        for start, body, end_body, end, left, right in sorted(groups, key=lambda g: g[3]-g[0]):
+            if any(
+                outer_start <= start and end <= outer_end
+                and outer_left.endswith("::") and float(outer_left[:-2]) <= 0
+                for outer_start, _, _, outer_end, outer_left, _ in groups
+            ):
+                continue
+            pieces = re.split(r"(?<!\\),", visual[body:end_body])
+            matches = [_key(p) in UNWEIGHTED_ARTIST_TAGS for p in pieces]
+            if not any(matches):
+                continue
+            result = []
+            pending = []
+            for piece, match in zip(pieces, matches):
+                if match:
+                    if pending:
+                        run = ",".join(pending).strip(" ,\t\n\r")
+                        if run:
+                            result.append(left + run + right)
+                        pending.clear()
+                    result.append(piece.strip())
+                else:
+                    pending.append(piece)
+            run = ",".join(pending).strip(" ,\t\n\r")
+            if run:
+                result.append(left + run + right)
+            candidate = visual[:start] + ", ".join(result) + visual[end:]
+            if candidate != visual and not validate_prompt_emphasis(candidate):
+                visual = candidate
+                changed = True
+                break
+        if not changed:
+            break
+    return visual + prompt[len(original_visual):]
+
+
 def _read_catalog(path: Path = CATALOG_PATH) -> tuple[
     dict[str, dict[str, Any]], dict[str, dict[str, list[str]]], int
 ]:
@@ -255,6 +347,13 @@ def _rank_fresh_tags(
         preferred = matched[:preferred_slots]
     picked = set(preferred)
     broader = [t for t in tags if t not in picked]
+    # The first shuffle randomizes equal-score ranks. Removing its earliest
+    # matches would leave mismatches disproportionately near the front of the
+    # residual deck. Draw the broader slots from a new independent shuffle,
+    # only when the appearance preference actually reserved candidates.
+    # Keep the legacy no-preference / overlap-only RNG sequence unchanged.
+    if preference and preferred:
+        rand.shuffle(broader)
     return preferred + broader
 
 

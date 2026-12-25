@@ -16,6 +16,7 @@ from io import BytesIO
 from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.parse import unquote, urlparse
+from uuid import uuid4
 
 import astrbot.api.message_components as Comp
 from astrbot.api import logger
@@ -628,10 +629,32 @@ class ImageProcessor:
             mime = detect_mime_type(img_bytes)
             extension = GENERATED_IMAGE_EXTENSIONS.get(mime, ".png")
             file_name = f"gen_{task_id}_{int(time.time())}_{hashlib.md5(img_bytes).hexdigest()[:6]}{extension}"
+            def write_unique(directory: str) -> Path:
+                # A provider can return identical bytes for two paid subrequests
+                # in the same second. Do not let their output paths collide.
+                parent = ensure_image_dir(directory)
+                candidate = parent / file_name
+                for _ in range(10):
+                    try:
+                        stream = candidate.open("xb")
+                    except FileExistsError:
+                        candidate = parent / f"{Path(file_name).stem}_{uuid4().hex[:12]}{extension}"
+                        continue
+                    try:
+                        with stream:
+                            stream.write(img_bytes)
+                    except OSError:
+                        try:
+                            candidate.unlink()
+                        except OSError:
+                            pass
+                        raise
+                    return candidate
+                raise OSError("无法分配唯一图片文件名")
+
             target_dir = self._generated_dir
             try:
-                file_path = ensure_image_dir(target_dir) / file_name
-                file_path.write_bytes(img_bytes)
+                file_path = write_unique(target_dir)
             except OSError as exc:
                 if target_dir == self._temp_dir:
                     raise
@@ -639,8 +662,7 @@ class ImageProcessor:
                     f"{LOG} 持久化目录不可写，回退到临时目录: {safe_log_error_body(exc)}"
                 )
                 target_dir = self._temp_dir
-                file_path = ensure_image_dir(target_dir) / file_name
-                file_path.write_bytes(img_bytes)
+                file_path = write_unique(target_dir)
             if target_dir == self._persist_dir:
                 self._prune_persisted_images()
             return str(file_path)

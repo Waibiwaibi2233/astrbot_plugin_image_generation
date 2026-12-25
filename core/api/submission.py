@@ -16,11 +16,17 @@ from ..config.templates import (
     resolve_named_templates,
 )
 from ..generation.options import is_explicit_size, split_gif_prompt_option
+from ..generation.gpt_image_context import (
+    attach_reference_guidance, is_gpt_image_adapter, nearest_gpt_aspect,
+    reference_source, resolve_gpt_operation, single_user_input_index,
+    template_reference_source, user_reference_count,
+)
 from ..generation.reference_collector import (
     collect_reference_images_from_templates,
     deduplicate_reference_images,
     download_reference_images,
     filter_template_images_for_adapter,
+    finalize_reference_images,
     merge_reference_images_by_priority,
     validate_outfit_reference_mode,
 )
@@ -32,6 +38,7 @@ from ..shared.logging import (
     safe_log_text,
 )
 from ..shared.nai_reference import normalize_outfit_strength
+from ..shared.constants import SUPPORTED_ASPECT_RATIOS
 from ..shared.nai_clean_context import (
     add_reference_metadata,
     build_nai_clean_context,
@@ -155,6 +162,7 @@ async def submit_image_generation(
     adapter_type = getattr(
         getattr(generator, "adapter_config", None), "type", None
     )
+    gpt_image = is_gpt_image_adapter(getattr(generator, "adapter_config", None), resolved_model)
     normalized_resolution, resolution_error = normalize_requested_resolution(
         final_resolution, adapter_type
     )
@@ -250,6 +258,7 @@ async def submit_image_generation(
         )
 
     try:
+        gpt_reference_map: list[dict[str, Any]] = []
         references = await _collect_reference_images(
             plugin,
             reference_image_sources=reference_image_sources,
@@ -259,6 +268,7 @@ async def submit_image_generation(
             unified_msg_origin=scope,
             request_source=request_source,
             generator=generator,
+            **({"reference_map_out": gpt_reference_map} if gpt_image else {}),
         )
         outfit_references: list[ImageData] = []
         if outfit_reference_sources:
@@ -295,6 +305,17 @@ async def submit_image_generation(
             outfit_reference_count=outfit_reference_count,
             outfit_reference_strength=outfit_strength,
         )
+        if gpt_image and gpt_reference_map:
+            operation = resolve_gpt_operation(
+                prompt, {}, actual_user_images=user_reference_count(gpt_reference_map)
+            )
+            final_prompt, nai_clean_context = attach_reference_guidance(
+                final_prompt, nai_clean_context, gpt_reference_map, operation
+            )
+            if operation == "edit" and not explicit_aspect_ratio:
+                index = single_user_input_index(gpt_reference_map)
+                if index is not None:
+                    final_aspect_ratio = nearest_gpt_aspect(references[index-1], SUPPORTED_ASPECT_RATIOS) or final_aspect_ratio
 
         preset_summary, preset_label = format_template_summary(
             matched_presets,
@@ -508,6 +529,7 @@ async def _collect_reference_images(
     unified_msg_origin: str,
     request_source: str,
     generator: ImageGenerator,
+    reference_map_out: list[dict[str, Any]] | None = None,
 ) -> list[ImageData]:
     capabilities = generator.adapter.get_capabilities()
     has_references = bool(
@@ -527,6 +549,7 @@ async def _collect_reference_images(
 
     encoded_images = _decode_reference_images(plugin, reference_image_data)
     images_data: list[ImageData] = []
+    sources: list[dict[str, Any]] = []
     workspace_dir = plugin.image_processor.workspace_dir_for_origin(unified_msg_origin)
     if template_images:
         images_data.extend(
@@ -538,21 +561,18 @@ async def _collect_reference_images(
                 workspace_dir=workspace_dir,
             )
         )
-    images_data.extend(
-        await download_reference_images(
-            plugin.image_processor,
-            reference_image_sources,
-            reference_label="公共接口",
-            task_id=task_id,
-            log_context="PublicAPI",
-            workspace_dir=workspace_dir,
-        )
+        sources.extend(template_reference_source(label) for label, _ in template_images)
+    url_images = await download_reference_images(
+        plugin.image_processor, reference_image_sources, reference_label="公共接口",
+        task_id=task_id, log_context="PublicAPI", workspace_dir=workspace_dir,
     )
+    images_data.extend(url_images)
+    sources.extend(reference_source("explicit", i) for i in range(1, len(url_images)+1))
     images_data.extend(encoded_images)
-    return deduplicate_reference_images(
-        images_data,
-        task_id=task_id,
-        log_context="PublicAPI",
+    sources.extend(reference_source("api", i) for i in range(1, len(encoded_images)+1))
+    return finalize_reference_images(
+        images_data, sources, reference_map_out=reference_map_out,
+        task_id=task_id, log_context="PublicAPI",
     )
 
 

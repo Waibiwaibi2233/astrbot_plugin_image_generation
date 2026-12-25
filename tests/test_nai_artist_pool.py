@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import ast
+import re
+from astrbot_plugin_image_generation.core.generation import nai_art_direction as art_direction
 import json
 import re
 import sys
@@ -51,7 +53,7 @@ class ArtistPoolTests(unittest.TestCase):
         self.assertEqual(pool.CATEGORY_IDS, tuple("ABCDEFGHIJKLMNO"))
         members = [t for g in catalog.values() for t in g["tags"]]
         self.assertEqual(members, [])
-        self.assertEqual(REAL_READ_CATALOG()[1:], ({}, 5))
+        self.assertEqual(REAL_READ_CATALOG()[1:], ({}, 13))
         self.assertTrue(all(len(group["tags"]) == len(set(group["tags"])) for group in catalog.values()))
 
     def test_empty_public_catalog_works_without_artists(self):
@@ -606,13 +608,19 @@ class CleanerRequestTests(unittest.IsolatedAsyncioTestCase):
             validate_output_artists=pool.validate_output_artists,
             extract_artist_tags=pool.extract_artist_tags,
             validate_prompt_emphasis=pool.validate_prompt_emphasis,
+            visual_prompt=pool.visual_prompt, re=re, nai_artist_pool=pool,
+            normalize_cleaner_upstream=art_direction.normalize_cleaner_upstream,
+            tested_artist_notes=art_direction.tested_artist_notes,
+            candidate_facet_mismatches=art_direction.candidate_facet_mismatches,
+            preserve_explicit_adult_age=art_direction.preserve_explicit_adult_age,
         )
         tree = ast.parse((ROOT / "core/generation/nai_prompt_cleaner.py").read_text())
         classes = [n for n in tree.body if isinstance(n, ast.ClassDef)]
         # Never execute or instantiate HTTP implementation in an offline test.
         for cls in classes:
             cls.body = [n for n in cls.body if not (isinstance(n, ast.AsyncFunctionDef) and n.name == "_post_chat")]
-        exec(compile(ast.Module(body=classes, type_ignores=[]), "actual_cleaner_source", "exec"), ns)
+        visual_helpers = [n for n in tree.body if (isinstance(n, ast.FunctionDef) and n.name in {"_simple_active_tags", "validate_visual_conflicts", "validate_tested_artist_weight"}) or (isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id in {"_CONFLICT_MEDIA", "_SIMPLE_WEIGHT"} for t in n.targets))]
+        exec(compile(ast.Module(body=visual_helpers + classes, type_ignores=[]), "actual_cleaner_source", "exec"), ns)
         return ns["NAIPromptCleaner"](NS(_get_config_section=lambda _: {"enabled": True, "api_key": "TEST_ONLY"}))
 
     def template(self):

@@ -1,5 +1,5 @@
 {
-  "version": 5,
+  "version": 13,
   "categories": {
     "A": {
       "label": "动画赛璐璐（清晰线稿、硬边阴影、简洁色块）",
@@ -60,6 +60,26 @@
     "O": {
       "label": "环境概念艺术（建筑、风景、空间透视、背景层次）",
       "tags": []
+    }
+  },
+  "facet_labels": {
+    "eyes": {
+      "round": "圆眼／较大眼睑开合",
+      "natural": "自然椭圆眼",
+      "slender": "狭长眼"
+    },
+    "face": {
+      "round": "圆润脸",
+      "soft": "柔和轮廓",
+      "defined": "轮廓棱角较清晰"
+    },
+    "presentation": {
+      "cute": "可爱活泼",
+      "gentle": "温柔清秀",
+      "cool": "冷感利落",
+      "elegant": "成熟优雅的视觉气质",
+      "cartoon": "卡通夸张",
+      "neutral": "自然中性"
     }
   },
   "character_facets": {},

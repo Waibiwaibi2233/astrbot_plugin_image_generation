@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -18,9 +19,10 @@ from ..shared.constants import (
     DEFAULT_NAI_CLEANER_RESPONSE_FORMAT,
 )
 from ..shared.logging import safe_log_text
+from ..shared import nai_artist_pool
 from ..shared.nai_artist_pool import (
     extract_artist_tags, render_candidate_prompt, validate_artist_plan,
-    validate_output_artists, validate_prompt_emphasis,
+    validate_output_artists, validate_prompt_emphasis, visual_prompt,
 )
 from ..shared.nai_clean_context import build_nai_clean_context
 from ..shared.nai_v5_tokenizer import (
@@ -29,11 +31,122 @@ from ..shared.nai_v5_tokenizer import (
     get_nai_v5_token_counter,
 )
 from ..shared.resolution import validate_novelai_target_canvas
+from .nai_art_direction import (normalize_cleaner_upstream, tested_artist_notes,
+    candidate_facet_mismatches, preserve_explicit_adult_age)
 
 NAI_CLEANER_PROMPT_PATH = (
     Path(__file__).resolve().parent.parent / "prompts" / "nai_prompt_adapter.txt"
 )
 NAI_CLEANER_MAX_COMPRESSION_RETRIES = 1
+
+# Deliberately small set: exact visual controls, not arbitrary semantic
+# equivalence. This preflight runs only for model-cleaned prompts.
+_CONFLICT_MEDIA = {
+    "cel shading": "cel shading", "flat color": "flat color",
+    "flat colors": "flat color", "watercolor": "watercolor",
+    "watercolor (medium)": "watercolor", "3d": "3d",
+    "3d (medium)": "3d", "3d render": "3d", "cgi": "3d",
+    "monochrome": "monochrome", "screentone": "screentone",
+    "white background": "white background",
+    "simple background": "simple background",
+    "flat lighting": "flat lighting", "sketch": "sketch",
+    "lineart": "lineart", "no lineart": "no lineart",
+    "low complexity": "low complexity", "medium complexity": "medium complexity",
+    "high complexity": "high complexity",
+}
+_SIMPLE_WEIGHT = re.compile(r"^([+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?)::")
+
+
+def _simple_active_tags(prompt: str) -> set[str] | None:
+    """Recognize exact comma tags in simple visual portions, without guessing.
+
+    Character-separated, escaped or ambiguous interior emphasis structures
+    are skipped. Balanced outer bracket emphasis preserves the sign of a tag;
+    zero/negative numerical weights are not assertions. Literal Text:
+    suffixes never participate in media comparisons.
+    """
+    visual = visual_prompt(prompt)
+    if "|" in visual or "\\" in visual:
+        return None
+    if validate_prompt_emphasis(visual):
+        return None
+    active, weight = set(), 1.0
+    for term in visual.split(","):
+        # Braces/brackets around a complete tag or comma group only scale
+        # its magnitude; stripping them does not turn negative numeric
+        # emphasis positive. Do not join partial words with interior syntax.
+        term = term.strip().strip("{}[]").strip()
+        match = _SIMPLE_WEIGHT.match(term)
+        if match:
+            weight = float(match.group(1))
+            term = term[match.end():].strip().strip("{}[]").strip()
+        closing = term.endswith("::")
+        if closing:
+            term = term[:-2].strip().strip("{}[]").strip()
+        if "::" in term or any(c in term for c in "{}[]"):
+            return None
+        if weight > 0 and term:
+            active.add(re.sub(r"\s+", " ", term.casefold()))
+        if closing:
+            weight = 1.0
+    return active
+
+
+def validate_tested_artist_weight(positive: str, plan: dict[str, Any]) -> str | None:
+    """Avoid a reproducible V5 Full artifact from auto-boosting this artist.
+
+    Only a numerically boosted exact tag in a simple closed block is checked;
+    explicit user artists and ambiguous syntax are left untouched.
+    """
+    explicit = {str(a).strip().casefold() for a in plan.get("explicit_artists", [])}
+    guarded = set(nai_artist_pool.UNWEIGHTED_ARTIST_TAGS) - explicit
+    if not guarded:
+        return None
+    visual = visual_prompt(positive)
+    if "|" in visual or "\\" in visual:
+        return None
+    weight = 1.0
+    for item in visual.split(","):
+        item = item.strip()
+        match = _SIMPLE_WEIGHT.match(item)
+        if match:
+            weight = float(match.group(1))
+            item = item[match.end():].strip()
+        closing = item.endswith("::")
+        if closing:
+            item = item[:-2].strip()
+        if weight > 1 and item.casefold() in guarded:
+            return "V5 Full 实测该自动画师数字增强会花屏；保留该画师时使用无数字强化的原始标签"
+        if closing:
+            weight = 1.0
+    return None
+
+
+def validate_visual_conflicts(positive: str, negative: str) -> str | None:
+    """Ask the existing validation retry to resolve only clear contradictions."""
+    pos, neg = _simple_active_tags(positive), _simple_active_tags(negative)
+    if pos is None or neg is None:
+        return None
+    pmedia = {_CONFLICT_MEDIA[t] for t in pos if t in _CONFLICT_MEDIA}
+    nmedia = {_CONFLICT_MEDIA[t] for t in neg if t in _CONFLICT_MEDIA}
+    collisions = sorted(pmedia & nmedia)
+    # Only exact incompatible single-subject camera controls, not narrative prose.
+    # Intentional multiple views, multiple characters, or separated prompts are excluded.
+    multiple_subjects = ({"1girl", "1boy"} <= pos) or bool({"2girls", "2boys", "3girls", "3boys", "multiple girls", "multiple boys", "multiple characters", "group"} & pos)
+    one_subject = not multiple_subjects and bool({"solo", "1girl", "1boy"} & pos)
+    multi_view = {"multiple views", "split image", "split screen", "character sheet", "reference sheet", "comic", "collage", "multiple panels"} & pos
+    tight = {"close-up", "closeup", "face close-up", "extreme close-up", "headshot", "bust", "upper body", "waist-up", "waist up", "cowboy shot", "knee-up"}
+    full = {"full body", "full-body", "head-to-toe", "head to toe"}
+    if one_subject and not multi_view and (pos & tight) and (pos & full):
+        return "单人物单画面景别冲突：特写/半身/膝上与全身同时启用；请按用户要求、可见动作和景别建议选择一种主景别"
+    if collisions:
+        return "正负面视觉控制直接抵消：" + "、".join(collisions)
+    suffix = positive[len(visual_prompt(positive)):]
+    literal = suffix.removeprefix("Text:").strip() if suffix else ""
+    if literal and ("no text" in pos or "text" in neg):
+        return "指定文字与 no text 或负面 text 直接冲突"
+    return None
+
 
 
 @dataclass
@@ -465,8 +578,19 @@ class NAIPromptCleaner:
                     f"NAI 清洗器收到的 target_canvas 无效：{canvas_error or '格式错误'}"
                 )
             clean_target_canvas = canvas.to_target_dict()
+        cleaner_prompt, cleaner_sources, stripped_bundle = normalize_cleaner_upstream(
+            prompt, sources, references=references, style_preset=style_preset,
+            locked_tags=locked_tags,
+        )
+        if stripped_bundle:
+            # Advisory policy only; the removed values are not re-injected.
+            system_prompt += (
+                "\n\n[本轮来源说明] 上游的通用CG/质感套组已被识别为自动填充而非用户明确要求。"
+                "请按人物、场景、实际候选和目标风格独立完成美术设计；不要机械恢复那组通用媒介词。"
+                "保留用户原话、锁定内容、正常风格选择和具体细节。"
+            )
         user_payload: dict[str, Any] = {
-            "positive": prompt,
+            "positive": cleaner_prompt,
             "negative": negative if isinstance(negative, str) else "",
             "quality_preset": preset,
         }
@@ -474,12 +598,30 @@ class NAIPromptCleaner:
             user_payload["target_canvas"] = clean_target_canvas
         if artist_plan is not None:
             user_payload["artist_plan"] = artist_plan
+            mismatches = candidate_facet_mismatches(artist_plan)
+            if mismatches:
+                user_payload["candidate_appearance_mismatches"] = mismatches
+                system_prompt += (
+                    "\n\n candidate_appearance_mismatches 仅表示样图归纳的眼形/脸型与本次偏好有明确差异，"
+                    "缺失不是不相容。不强制过滤或重画参考人物。若普通人物主角需清楚呈现五官，"
+                    "在符合媒介的候选中优先让主导画师的已知眼脸表现与偏好相容；"
+                    "不要在没有明确造型意图时叠加多位偏差方向相同的画师；辅助画师也可能强烈影响脸。"
+                    "用户明确的身份、外貌及画师优先。"
+                )
+            visual_notes = tested_artist_notes(artist_plan)
+            if visual_notes:
+                user_payload["artist_visual_notes"] = visual_notes
+                system_prompt += (
+                    "\n\nartist_visual_notes 仅为当前候选中部分已做同模型多样本对照的表现观察，"
+                    "不是画师优劣排名、额外候选或用户要求。依主导媒介、人物设定和本场景判断相容性，"
+                    "不要因有观察备注就优先压过未标注的更适合画师，也不要照抄备注成词串。"
+                )
         user_payload.update(
             build_nai_clean_context(
                 style_preset=style_preset,
                 locked_tags=locked_tags,
                 references=references,
-                sources=sources,
+                sources=cleaner_sources,
             )
         )
 
@@ -567,6 +709,9 @@ class NAIPromptCleaner:
                         usage_tokens.get("total_tokens")
                     ),
                 )
+            result.positive = preserve_explicit_adult_age(
+                result.positive, sources, references=references, locked_tags=locked_tags,
+            )
             artist_error = validate_output_artists(result.positive, validation_plan)
             syntax_error = None
             for field, value in (("positive", result.positive), ("negative", result.negative)):
@@ -574,7 +719,9 @@ class NAIPromptCleaner:
                 if error:
                     syntax_error = f"{field}：{error}"
                     break
-            validation_error = artist_error or syntax_error
+            validation_error = artist_error or syntax_error or validate_tested_artist_weight(
+                result.positive, validation_plan
+            ) or validate_visual_conflicts(result.positive, result.negative)
             if validation_error:
                 # Use the existing one-retry budget, including compression.
                 # Never send a malformed result or silently rewrite weights.

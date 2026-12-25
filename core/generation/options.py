@@ -16,6 +16,13 @@ from ..shared.resolution import (
 )
 
 
+def normalize_tool_bool(value: Any) -> bool:
+    """Use the execution-layer boolean convention for stringified tool flags."""
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes", "on"}
+    return bool(value)
+
+
 class GenerationOptions(NamedTuple):
     prompt: str
     aspect_ratio: str | None = None
