@@ -305,6 +305,15 @@ class PagePayloadMixin:
                         if key in sampling
                     }
                 context = getattr(record, "nai_clean_context", {}) or {}
+                selected_recipe = metadata.get("recipe")
+                if isinstance(selected_recipe, dict):
+                    payload["nai_recipe_summary"] = selected_recipe
+                elif isinstance(context, dict) and context.get("recipe_id"):
+                    from ..shared.nai_recipe_catalog import recipe_for, recipe_summary
+                    try:
+                        payload["nai_recipe_summary"] = recipe_summary(recipe_for(context["recipe_id"]), source=context.get("recipe_selection_source", "fallback"))
+                    except (ValueError, OSError, TypeError):
+                        pass
                 plan = context.get("artist_plan") if isinstance(context, dict) else None
                 if isinstance(plan, dict):
                     from ..shared.nai_artist_pool import extract_artist_tags, normalize_character_style

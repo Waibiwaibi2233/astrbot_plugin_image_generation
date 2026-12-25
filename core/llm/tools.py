@@ -78,6 +78,7 @@ from ..shared.logging import (
     safe_log_text,
 )
 from ..shared.nai_reference import normalize_outfit_strength
+from ..shared.nai_recipe_catalog import recent_recipe_ids
 from ..shared.nai_artist_pool import CATEGORY_IDS, MAX_ARTISTS, MAX_CATEGORIES
 from ..shared.nai_artist_pool import CHARACTER_FACETS
 from ..shared.nai_clean_context import (
@@ -936,6 +937,10 @@ class ImageGenerationTool(FunctionTool[AstrAgentContext]):
         planning_reason = None
         planning_brief = None
         planning_framing = None
+        if _is_novelai:
+            kwargs.pop("recipe_id", None)
+            kwargs.pop("recipe_selection_source", None)
+            kwargs["_recent_recipe_ids"] = recent_recipe_ids(getattr(plugin,"task_manager",None), str(getattr(probe_event,"unified_msg_origin","") or ""), str(getattr(probe_event,"get_sender_id",lambda:"")() or ""))
         if _is_novelai or _is_gpt_image:
             planner = ImagePlanner(plugin.config_manager)
             plan = await planner.plan(
@@ -965,7 +970,7 @@ class ImageGenerationTool(FunctionTool[AstrAgentContext]):
         if _is_novelai:
             # Apply the same explicit-only rule when planning fails; never
             # inject an old preset just because the upstream guessed one.
-            kwargs["style"] = explicit_style(raw_user_message)
+            kwargs["style"] = None
             user_canvas_intent, user_canvas_error = detect_explicit_canvas_request(
                 raw_user_message
             )
@@ -1219,11 +1224,10 @@ class ImageGenerationTool(FunctionTool[AstrAgentContext]):
             sources=prompt_sources,
             planning_status=planning_status,
             planning_reason=planning_reason,
-            artist_categories=kwargs.get("artist_categories") if _is_novelai else None,
-            artist_primary_category=kwargs.get("artist_primary_category") if _is_novelai else None,
-            artist_count=kwargs.get("artist_count") if _is_novelai else None,
-            artist_character_style=kwargs.get("artist_character_style") if _is_novelai else None,
-            artist_character_style_source=kwargs.get("artist_character_style_source") if _is_novelai else None,
+            recipe_id=kwargs.get("recipe_id") if _is_novelai else None,
+            recipe_selection_source=kwargs.get("recipe_selection_source") if _is_novelai else None,
+            artist_categories=None,
+
         )
 
         return await _start_generation_task(

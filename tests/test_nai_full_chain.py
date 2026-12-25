@@ -90,14 +90,12 @@ class HTTPFixtures:
                         result["visual_brief"] = outer.design_brief
                     if outer.framing:
                         result["framing"] = outer.framing
-                    if outer.invalid_optional:
-                        result["artist_character_style"] = None
-                        result["artist_character_style_source"] = "reference"
+                    result["recipe_id"] = "P004" if not outer.invalid_optional else "NOT_A_RECIPE"
                 else:
                     outer.cleaner_calls.append((copy.deepcopy(json), payload))
-                    picks = payload["artist_plan"]["candidates"]
-                    chosen = picks[0]["tag"] if picks else ""
-                    explicit = payload["artist_plan"]["explicit_artists"]
+                    assert payload["recipe"]["recipe_id"].startswith("P")
+                    chosen = ""
+                    explicit = []
                     style_vocab = {
                         "A": "cel shading, flat color", "B": "fresh anime illustration",
                         "C": "delicate lineart", "D": "soft gradients",
@@ -114,7 +112,7 @@ class HTTPFixtures:
                              chosen, style_vocab[outer.categories[0]], "anime illustration", subject]
                     result = {"positive": ", ".join(p for p in parts if p), "negative": "lowres, bad anatomy", "warnings": []}
                     if outer.invalid:
-                        result["positive"] += ", artist:outside-fixture-catalog"
+                        result["positive"] += ", 1.2::unclosed"
                     if outer.always_conflict or (outer.conflict and len(outer.cleaner_calls) == 1):
                         result["negative"] += ", 3d (medium)"
                 envelope = {"choices": [{"finish_reason": "stop", "message": {"content": __import__("json").dumps(result)}}],
@@ -202,7 +200,7 @@ class FullChainTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("artist_categories", schema["properties"])
             self.assertNotIn("model", schema["properties"])
             self.assertIn("一般高清要求不等于指定媒介", schema["properties"]["prompt"]["description"])
-            self.assertIn("未指定的美术表现由插件规划和清洗器完成", schema["properties"]["prompt"]["description"])
+            self.assertIn("未指定的美术表现由下游规划器与所选配方完成", schema["properties"]["prompt"]["description"])
             manager.start_generation_workers(1)
             raw = raw_prompt or "3d render, cel shading, 1.2::artist:synthetic guarded artist::, adult woman, 侧卧"
             args = dict(prompt=raw, subject=subject, use_context_images=use_context)
@@ -245,9 +243,9 @@ class FullChainTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(r.status, GenerationTaskStatus.SUCCEEDED)
         self.assertEqual(len(http.planner_calls), 1)
         self.assertEqual(len(http.cleaner_calls), 1)
-        plan = r.nai_clean_context["artist_plan"]
-        self.assertEqual([c["id"] for c in plan["categories"]], ["M", "E"])
-        self.assertEqual(plan["character_style"]["face"], ["soft"])
+        self.assertEqual(r.nai_clean_context["recipe_id"], "P004")
+        self.assertNotIn("artist_plan", r.nai_clean_context)
+        self.assertEqual(r.nai_clean_context["recipe_selection_source"],"planned")
         payload = http.cleaner_calls[0][1]
         self.assertIn("configured_negative", {s["source"] for s in payload["sources"]})
         self.assertIn("upstream", {s["source"] for s in payload["sources"]})
@@ -283,21 +281,22 @@ class FullChainTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(explicit=explicit):
                 r, http = await self.run_chain(use_context=True, explicit=explicit)
                 self.assertEqual(r.status, GenerationTaskStatus.SUCCEEDED, r.error)
-                self.assertEqual("character_style" in r.nai_clean_context["artist_plan"], explicit)
+                self.assertEqual(r.nai_clean_context["recipe_id"], "P004")
+                self.assertNotIn("artist_plan", r.nai_clean_context)
                 payload = http.image_calls[0][1]["parameters"]
                 self.assertEqual(len(payload["director_reference_secondary_strength_values"]), 1)
 
     async def test_outfit_only_keeps_preference(self):
         r, http = await self.run_chain(outfit=True)
         self.assertEqual(r.status, GenerationTaskStatus.SUCCEEDED, r.error)
-        self.assertIn("character_style", r.nai_clean_context["artist_plan"])
+        self.assertEqual(r.nai_clean_context["recipe_id"], "P004")
         self.assertEqual(r.nai_clean_context["references"][0]["type"], "outfit")
 
     async def test_clear_conflict_retries_only_text_and_then_paid_once(self):
         r, http = await self.run_chain(conflict=True)
         self.assertEqual(r.status, GenerationTaskStatus.SUCCEEDED, r.error)
         self.assertEqual(len(http.cleaner_calls), 2)
-        self.assertEqual(http.cleaner_calls[0][1]["artist_plan"], http.cleaner_calls[1][1]["artist_plan"])
+        self.assertEqual(http.cleaner_calls[0][1]["recipe"], http.cleaner_calls[1][1]["recipe"])
         self.assertEqual(len(http.image_calls), 1)
 
     async def test_invalid_or_repeated_conflict_never_posts_image(self):
@@ -315,20 +314,25 @@ class FullChainTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(http.planner_calls), 0)
         self.assertEqual(len(http.cleaner_calls), 0)
         self.assertEqual(r.nai_clean_status, "disabled")
-        self.assertIn("3d render, cel shading", http.image_calls[0][1]["input"])
+        from astrbot_plugin_image_generation.core.shared.nai_recipe_catalog import recipe_for,stabilize_numeric_suffix_weights,guard_empirical_recipe_weights
+        rid=r.nai_clean_context["recipe_id"]
+        expected=stabilize_numeric_suffix_weights(recipe_for(rid)["positive"])
+        self.assertIn(expected, http.image_calls[0][1]["input"])
+        self.assertNotIn("artist:synthetic guarded artist", http.image_calls[0][1]["input"])
         self.assertNotIn("躺姿约束", http.image_calls[0][1]["input"])
 
     async def test_optional_metadata_does_not_cause_full_library_fallback(self):
         r, http = await self.run_chain(invalid_optional=True)
         self.assertEqual(r.status, GenerationTaskStatus.SUCCEEDED, r.error)
         self.assertEqual(len(http.planner_calls), 1)
-        self.assertEqual(len(r.nai_clean_context["artist_plan"]["categories"]), 2)
-        self.assertNotIn("character_style", r.nai_clean_context["artist_plan"])
+        self.assertEqual(r.nai_clean_context["recipe_selection_source"], "fallback")
+        self.assertTrue(r.nai_clean_context["recipe_id"].startswith("P"))
 
     async def test_planner_error_and_paid_error_no_extra_paid_requests(self):
         r, http = await self.run_chain(planner_error=True)
         self.assertEqual(r.status, GenerationTaskStatus.SUCCEEDED, r.error)
-        self.assertEqual(len(r.nai_clean_context["artist_plan"]["categories"]), 15)
+        self.assertEqual(r.nai_clean_context["recipe_selection_source"],"fallback")
+        self.assertTrue(r.nai_clean_context["recipe_id"].startswith("P"))
         self.assertEqual(len(http.image_calls), 1)
         r, http = await self.run_chain(image_error=True)
         self.assertEqual(r.status, GenerationTaskStatus.FAILED)
@@ -349,7 +353,7 @@ class FullChainTests(unittest.IsolatedAsyncioTestCase):
         })
         self.assertEqual(r.status, GenerationTaskStatus.SUCCEEDED, r.error)
         self.assertEqual(http.planner_calls[0][1]["subject"], "none")
-        self.assertNotIn("character_style", r.nai_clean_context["artist_plan"])
+        self.assertNotIn("artist_plan", r.nai_clean_context)
 
     async def test_plan_failure_does_not_inject_rejected_legacy_style(self):
         r, http = await self.run_chain(planner_error=True,
@@ -378,6 +382,6 @@ class FullChainTests(unittest.IsolatedAsyncioTestCase):
                                  "极简点眼成年人表情包" if simplified else "普通角色插画",
                     raw_prompt="anime landscape" if code == "O" else "anime character")
                 self.assertEqual(r.status, GenerationTaskStatus.SUCCEEDED, r.error)
-                self.assertEqual([c["id"] for c in r.nai_clean_context["artist_plan"]["categories"]], [code])
-                self.assertEqual("character_style" in r.nai_clean_context["artist_plan"], not (simplified or code=="O"))
+                self.assertTrue(r.nai_clean_context["recipe_id"].startswith("P"))
+                self.assertNotIn("artist_plan", r.nai_clean_context)
                 self.assertEqual(len(http.image_calls), 1)

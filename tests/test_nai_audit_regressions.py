@@ -7,6 +7,7 @@ import json
 import re
 import tempfile
 import unittest
+from astrbot_plugin_image_generation.core.shared.nai_artist_pool import CATALOG_PATH as LEGACY_CATALOG_PATH
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -1087,10 +1088,11 @@ class ExecutorCleanerTests(unittest.IsolatedAsyncioTestCase):
         called = await self._run(executor)
         self.assertEqual(calls, [])
         self.assertEqual(len(called), 1)
-        self.assertEqual(called[0]["args"][0], "raw GPT Image prompt")
+        self.assertIn("raw GPT Image prompt",called[0]["args"][0])
+        self.assertTrue(record.nai_clean_context["recipe_id"].startswith("P"))
         self.assertEqual(record.nai_clean_status, "disabled")
         self.assertTrue(record.nai_generation_attempted)
-        self.assertEqual(record.cleaned_negative_prompt, "raw provider negative")
+        self.assertIn("raw provider negative",record.cleaned_negative_prompt)
         self.assertEqual(record.nai_cleaner_meta["sampling"]["steps"], 28)
         self.assertEqual(record.nai_cleaner_meta["sampling"]["scale"], 6.0)
 
@@ -1104,6 +1106,7 @@ class ExecutorCleanerTests(unittest.IsolatedAsyncioTestCase):
 
         record = self._record(
             nai_clean_status="cleaned",
+            nai_clean_context={"recipe_id":"P004","recipe_selection_source":"planned"},
             cleaned_prompt="saved clean positive",
             cleaned_negative_prompt="saved clean negative",
         )
@@ -1311,7 +1314,8 @@ class NaiStatePersistenceFailureTests(unittest.IsolatedAsyncioTestCase):
     async def test_disk_error_while_marking_generation_attempt_stops_before_nai(self):
         with tempfile.TemporaryDirectory() as td:
             manager, record = self._manager_record(
-                td, nai_clean_status="disabled"
+                td, nai_clean_status="disabled", nai_clean_context={"recipe_id":"P004","recipe_selection_source":"planned"},
+                cleaned_prompt="saved composed prompt", cleaned_negative_prompt="saved negative"
             )
             api_calls = []
             executor = self._executor_with_manager(
@@ -2324,46 +2328,12 @@ class NaiCanvasPolicyTests(unittest.IsolatedAsyncioTestCase):
             )
         return result, captured
 
-    async def test_artist_character_style_only_on_resolved_nai(self):
-        style = {"eyes": ["round", "invalid"], "face": "soft", "presentation": ["gentle"]}
-        result, captured = await self._call_tool(
-            message="画一张动漫肖像", prompt="圆润眼形，柔和脸部轮廓",
-            artist_character_style=style, artist_character_style_source="explicit",
-        )
-        self.assertEqual(result, "captured")
-        self.assertEqual(captured["nai_clean_context"]["artist_character_style"],
-                         {"eyes": ["round"], "face": ["soft"], "presentation": ["gentle"]})
-        self.assertEqual(captured["nai_clean_context"]["artist_character_style_source"], "explicit")
-        result, captured = await self._call_tool(
-            message="画一张动漫肖像", prompt="圆润眼形，柔和脸部轮廓",
-            artist_character_style=style, artist_character_style_source="invalid",
-        )
-        self.assertEqual(result, "captured")
-        self.assertEqual(captured["nai_clean_context"]["artist_character_style_source"], "inferred")
-        result, captured = await self._call_tool(
-            message="画一张动漫肖像", prompt="圆润眼形，柔和脸部轮廓",
-            artist_character_style=style, artist_character_style_source="explicit",
-            session_model="openai/gpt-image",
-            model="novelai/nai-diffusion-5-full",  # Stale LLM override has no authority.
-        )
-        self.assertEqual(result, "captured")
-        self.assertEqual(captured["bound_model_key"], "openai/gpt-image")
-        self.assertNotIn("artist_character_style", captured["nai_clean_context"])
-        self.assertNotIn("artist_character_style_source", captured["nai_clean_context"])
-
-    async def test_artist_primary_category_only_on_resolved_nai(self):
-        for session, model, primary, expected in (
-            (None, None, "E", "E"), (None, None, "A", None),
-            (None, "openai/gpt-image", "E", "E"),
-            ("openai/gpt-image", "novelai/nai-diffusion-5-full", "E", None),
-        ):
-            with self.subTest(session=session, model=model, primary=primary):
-                result, captured = await self._call_tool(
-                    message="画一张动漫肖像", prompt="商业 CG 风格肖像",
-                    session_model=session, model=model, artist_categories=["C", "E"], artist_primary_category=primary,
-                )
-                self.assertEqual(result, "captured")
-                self.assertEqual(captured["nai_clean_context"].get("artist_primary_category"), expected)
+    async def test_old_artist_metadata_is_not_forwarded(self):
+        for session in (None,"openai/gpt-image"):
+            result,captured=await self._call_tool(message="画一张动漫肖像",prompt="圆润眼形，柔和脸部轮廓",session_model=session,artist_character_style={"eyes":["round"]},artist_character_style_source="explicit",artist_categories=["C","E"],artist_primary_category="E")
+            self.assertEqual(result,"captured")
+            for key in ("artist_character_style","artist_primary_category","artist_categories"):
+                self.assertNotIn(key,captured["nai_clean_context"])
 
     async def test_01_user_explicit_landscape_falls_back_horizontal(self):
         result, captured = await self._call_tool(

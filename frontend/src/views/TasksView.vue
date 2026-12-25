@@ -247,7 +247,14 @@
             <div class="prompt-label">{{ t("detail.naiSampling", "NAI 已记录的请求参数") }}</div>
             <div class="prompt-text">Steps {{ detail.nai_sampling.steps }} · CFG {{ detail.nai_sampling.scale }} · {{ detail.nai_sampling.sampler }} · {{ detail.nai_sampling.noise_schedule }}</div>
           </div>
-          <div v-if="detail.nai_artist_summary" class="prompt-block">
+          <div v-if="detail.nai_recipe_summary" class="prompt-block">
+            <div class="prompt-label">NAI 画风配方</div>
+            <div class="prompt-text">{{ detail.nai_recipe_summary.recipe_id }} · {{ detail.nai_recipe_summary.title }}</div>
+            <div class="detail-note">来源模型：{{ detail.nai_recipe_summary.source_model }} · {{ detail.nai_recipe_summary.selection_source === "planned" ? "规划器选择" : "兼容选串" }}</div>
+            <div class="detail-note">{{ (detail.nai_recipe_summary.tags || []).join(" / ") }}</div>
+            <div v-if="detail.nai_recipe_summary.repair_status" class="detail-note">{{ detail.nai_recipe_summary.repair_status === "v5_adapted" ? "V5 适配版" : detail.nai_recipe_summary.repair_status === "numeric_suffix_repaired" ? "已修正数字后缀加权语法" : "已校正画师权重" }}</div>
+          </div>
+          <div v-else-if="detail.nai_artist_summary" class="prompt-block">
             <div class="prompt-label">{{ t("detail.naiArtistPlan", "NAI 画师选择") }}</div>
             <div class="prompt-text">{{ detail.nai_artist_summary.selection_mode === "disabled" ? t("detail.naiNoNewArtists", "不新增画师") : detail.nai_artist_summary.selection_mode === "fallback" ? t("detail.naiPoolFallback", "全库回退（无有效类别计划）") : (detail.nai_artist_summary.categories.map(g => g.id).join(" / ") || "—") }} · {{ t("detail.naiPrimary", "主类") }} {{ detail.nai_artist_summary.primary_category || "—" }} · {{ t("detail.naiCandidates", "候选") }} {{ detail.nai_artist_summary.candidate_count }}</div>
             <div class="detail-note">{{ t("detail.naiCharacterStyle", "人物视觉偏好") }}：{{ Object.entries(detail.nai_artist_summary.character_style || {}).map(([key, values]) => key + ": " + values.join(" / ")).join(" · ") || t("detail.naiCharacterNone", "无有效偏好") }}<span v-if="detail.nai_artist_summary.character_style_source"> ({{ detail.nai_artist_summary.character_style_source }})</span></div>

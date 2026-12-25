@@ -1,0 +1,140 @@
+{
+  "version": 1,
+  "recipes": [
+    {
+      "recipe_id": "P001",
+      "source_id": "example-1",
+      "source_model": "v5",
+      "title": "Everyday illustration",
+      "tags": [
+        "二次元",
+        "清新",
+        "精致",
+        "淡彩"
+      ],
+      "positive": "soft lighting, delicate lineart, muted colors, very aesthetic",
+      "negative": "lowres, blurry, bad anatomy",
+      "female_specialized": false
+    },
+    {
+      "recipe_id": "P002",
+      "source_id": "example-2",
+      "source_model": "v5",
+      "title": "Watercolor",
+      "tags": [
+        "二次元",
+        "水彩",
+        "淡彩",
+        "清新"
+      ],
+      "positive": "watercolor, paper texture, soft color washes, very aesthetic",
+      "negative": "lowres, blurry, compression artifacts",
+      "female_specialized": false
+    },
+    {
+      "recipe_id": "P003",
+      "source_id": "example-3",
+      "source_model": "v5",
+      "title": "Cel animation",
+      "tags": [
+        "二次元",
+        "赛璐璐",
+        "线条感",
+        "平涂"
+      ],
+      "positive": "cel shading, clean lineart, clear color blocks, very aesthetic",
+      "negative": "lowres, blurry, bad anatomy",
+      "female_specialized": false
+    },
+    {
+      "recipe_id": "P004",
+      "source_id": "example-4",
+      "source_model": "v5",
+      "title": "Game illustration",
+      "tags": [
+        "二次元",
+        "游戏CG",
+        "半写实",
+        "精致",
+        "质感"
+      ],
+      "positive": "game cg, soft lighting, detailed fabric, very aesthetic",
+      "negative": "lowres, blurry, bad anatomy",
+      "female_specialized": false
+    },
+    {
+      "recipe_id": "P005",
+      "source_id": "example-5",
+      "source_model": "v5",
+      "title": "Painterly illustration",
+      "tags": [
+        "二次元",
+        "厚涂",
+        "光影",
+        "精致"
+      ],
+      "positive": "painterly, cinematic lighting, atmospheric perspective, very aesthetic",
+      "negative": "lowres, blurry, compression artifacts",
+      "female_specialized": false
+    },
+    {
+      "recipe_id": "P006",
+      "source_id": "example-6",
+      "source_model": "v5",
+      "title": "Monochrome comics",
+      "tags": [
+        "黑白",
+        "漫画",
+        "线条感"
+      ],
+      "positive": "monochrome, greyscale, manga, screentone, very aesthetic",
+      "negative": "full color, lowres, blurry",
+      "female_specialized": false
+    },
+    {
+      "recipe_id": "P007",
+      "source_id": "example-7",
+      "source_model": "v5",
+      "title": "Traditional-inspired illustration",
+      "tags": [
+        "古风",
+        "手绘",
+        "淡彩",
+        "精致"
+      ],
+      "positive": "ink wash, delicate linework, muted colors, very aesthetic",
+      "negative": "lowres, blurry, compression artifacts",
+      "female_specialized": false
+    },
+    {
+      "recipe_id": "P008",
+      "source_id": "example-8",
+      "source_model": "v5",
+      "title": "Stylized 3D",
+      "tags": [
+        "二次元",
+        "3D",
+        "游戏CG",
+        "质感"
+      ],
+      "positive": "3d rendering, stylized rendering, soft lighting, very aesthetic",
+      "negative": "lowres, blurry, bad anatomy",
+      "female_specialized": false
+    },
+    {
+      "recipe_id": "P009",
+      "source_id": "example-9",
+      "source_model": "v5",
+      "title": "Chibi sticker",
+      "tags": [
+        "二次元",
+        "萌系",
+        "Q版",
+        "清新"
+      ],
+      "positive": "chibi, simple shapes, bright colors, very aesthetic",
+      "negative": "lowres, blurry, distorted shape",
+      "female_specialized": false
+    }
+  ]
+}

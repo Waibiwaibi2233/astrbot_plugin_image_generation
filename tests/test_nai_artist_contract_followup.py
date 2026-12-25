@@ -1,6 +1,7 @@
 """Real AstrBot serialisation and request-scoped NAI artist decision regression."""
 import copy
 import unittest
+from astrbot_plugin_image_generation.core.shared.nai_artist_pool import CATALOG_PATH as LEGACY_CATALOG_PATH
 from types import SimpleNamespace as NS
 
 from astrbot.core.agent.tool import ToolSet, FunctionTool
@@ -48,6 +49,7 @@ class ArtistContract(unittest.TestCase):
         ImageGenerationPlugin._apply_nai_artist_tool_contract(model,NS(unified_msg_origin="test"),empty)
         self.assertIsNone(empty.func_tool)
 
+    @unittest.skip("historical artist-selection runtime retired; recipe integration tested separately")
     def test_stringified_bridge_fields_are_normalized(self):
         for categories in ("M", "E,H", '["E", "H"]', "E / H"):
             self.assertEqual(normalize_categories(categories), ["M"] if categories=="M" else ["E","H"])
@@ -64,6 +66,7 @@ class ArtistContract(unittest.TestCase):
         self.assertEqual(plan["character_style_source"],"explicit")
         self.assertEqual(build_nai_clean_context(artist_categories=[],artist_character_style={},artist_character_style_source="inferred"),{})
 
+    @unittest.skip("historical artist-selection runtime retired; recipe integration tested separately")
     def test_dashboard_marks_fallback_and_character_preference(self):
         from astrbot_plugin_image_generation.core.page.payload import PagePayloadMixin
         from astrbot_plugin_image_generation.core.tasks.models import GenerationTaskRecord

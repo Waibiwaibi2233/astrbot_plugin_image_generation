@@ -302,6 +302,8 @@ def build_nai_clean_context(
     artist_character_style: Any = None,
     artist_character_style_source: Any = None,
     artist_plan: Any = None,
+    recipe_id: Any = None,
+    recipe_selection_source: Any = None,
     planning_status: Any = None,
     planning_reason: Any = None,
 ) -> dict[str, Any]:
@@ -343,6 +345,9 @@ def build_nai_clean_context(
     if character_style:
         context["artist_character_style"] = character_style
         context["artist_character_style_source"] = normalize_character_style_source(artist_character_style_source)
+    if isinstance(recipe_id, str) and re.fullmatch(r"P[0-9]{3}", recipe_id):
+        context["recipe_id"] = recipe_id
+        context["recipe_selection_source"] = recipe_selection_source if recipe_selection_source in ("planned", "fallback") else "fallback"
     if isinstance(artist_plan, dict):
         # Only reused from durable task state. Validated before model invocation.
         context["artist_plan"] = dict(artist_plan)
@@ -402,6 +407,8 @@ def add_reference_metadata(
         artist_character_style=updated.get("artist_character_style"),
         artist_character_style_source=updated.get("artist_character_style_source"),
         artist_plan=updated.get("artist_plan"),
+        recipe_id=updated.get("recipe_id"),
+        recipe_selection_source=updated.get("recipe_selection_source"),
         planning_status=updated.get("planning_status"),
         planning_reason=updated.get("planning_reason"),
     )

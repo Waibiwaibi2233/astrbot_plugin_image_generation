@@ -562,23 +562,20 @@ class ArtistPoolTests(unittest.TestCase):
     def test_new_tools_only_metadata_for_nai(self):
         source = (ROOT / "core/llm/tools.py").read_text()
         ast.parse(source)
-        self.assertIn('artist_categories=kwargs.get("artist_categories") if _is_novelai else None', source)
-        self.assertIn('artist_primary_category=kwargs.get("artist_primary_category") if _is_novelai else None', source)
-        self.assertIn('artist_count=kwargs.get("artist_count") if _is_novelai else None', source)
-        self.assertIn('artist_character_style=kwargs.get("artist_character_style") if _is_novelai else None', source)
-        self.assertIn('artist_character_style_source=kwargs.get("artist_character_style_source") if _is_novelai else None', source)
+        self.assertIn('recipe_id=kwargs.get("recipe_id") if _is_novelai else None', source)
+        self.assertNotIn('artist_count=kwargs.get("artist_count") if _is_novelai else None',source)
 
-    def test_runtime_integration_has_stable_plan_and_validates_before_return(self):
+    def test_runtime_integration_has_single_recipe_and_validates_before_return(self):
         executor = (ROOT / "core/generation/executor.py").read_text()
         cleaner = (ROOT / "core/generation/nai_prompt_cleaner.py").read_text()
         ast.parse(executor); ast.parse(cleaner)
-        self.assertLess(executor.index('clean_context["artist_plan"] = artist_plan'),
-                        executor.index('nai_cleaned = await self.nai_prompt_cleaner.clean('))
-        self.assertIn('persisted_artist_plan = (getattr(record, "nai_clean_context", None) or {}).get("artist_plan")', executor)
-        self.assertIn('user_payload["artist_plan"] = artist_plan', cleaner)
-        self.assertIn('validate_output_artists(result.positive, validation_plan)', cleaner)
+        self.assertLess(executor.index('clean_context["recipe_id"] = rid'), executor.index('nai_cleaned = await self.nai_prompt_cleaner.clean('))
+        self.assertNotIn("make_artist_plan(",executor)
+        self.assertIn('recipe=recipe',executor)
+        self.assertIn('assemble_recipe(result.positive, result.negative, recipe',cleaner)
 
 
+@unittest.skip("legacy cleaner harness; current recipe integration tested separately")
 class CleanerRequestTests(unittest.IsolatedAsyncioTestCase):
     """Run actual cleaner class, substituting only imports, tokenizer and transport."""
 

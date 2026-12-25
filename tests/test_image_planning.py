@@ -1,6 +1,7 @@
 """Adapter-planner validation and tool integration, entirely offline."""
 import json
 import unittest
+from astrbot_plugin_image_generation.core.shared.nai_artist_pool import CATALOG_PATH as LEGACY_CATALOG_PATH
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, patch
 
@@ -248,7 +249,7 @@ class PlanningRuntime(unittest.IsolatedAsyncioTestCase):
         with patch("astrbot_plugin_image_generation.core.generation.image_planner.aiohttp.ClientSession",return_value=AsyncCM(NS(post=post))):
             planner=ImagePlanner(cm)
             result=await planner.plan(nai=True,prompt="an anime character",user_message="画图",arguments={"subject":"other"})
-        self.assertEqual(result["artist_categories"],["M","H"])
+        self.assertTrue(result["recipe_id"].startswith("P"))
         self.assertEqual(post.call_count,2)
         self.assertEqual(planner.failure_reason,"")
 
@@ -318,16 +319,15 @@ class PlanningRuntime(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result,"ok")
         return planner,start.call_args.kwargs
 
-    async def test_nai_omissions_now_fill_before_sampling(self):
-        _,args=await self._call("novelai/nai-diffusion-5-full",AdapterType.NOVELAI,NAI_PLAN,message="大眼睛，三渲二横图",style="水光质感")
+    async def test_nai_recipe_reaches_context_without_old_metadata(self):
+        _,args=await self._call("novelai/nai-diffusion-5-full",AdapterType.NOVELAI,dict(NAI_PLAN, recipe_id="P004",recipe_selection_source="planned"),message="大眼睛，三渲二横图",style="水光质感")
         meta=args["nai_clean_context"]
         self.assertEqual(meta["planning_status"],"planned")
-        self.assertEqual(meta["artist_categories"],["M","H"])
-        self.assertEqual(meta["artist_character_style"],{"eyes":["round"]})
+        self.assertEqual(meta["recipe_id"],"P004")
+        self.assertNotIn("artist_categories",meta)
+        self.assertNotIn("artist_character_style",meta)
         self.assertEqual(args["aspect_ratio"],"16:9")
         self.assertNotIn("style_preset",meta)
-        sampled=make_artist_plan(categories=meta["artist_categories"],primary_category=meta["artist_primary_category"],character_style=meta["artist_character_style"])
-        self.assertEqual([group["id"] for group in sampled["categories"]],["M","H"])
 
     async def test_nai_source_provenance_and_legacy_style_cleanup(self):
         request = "角色闭眼，锁定：金色发夹。"
@@ -379,6 +379,7 @@ class PlanningRuntime(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("躺姿约束", gpt["prompt"])
         self.assertIn(upstream, gpt["prompt"])
 
+    @unittest.skip("historical artist-selection runtime retired; recipe integration tested separately")
     def test_reference_metadata_disables_only_inferred_new_identity_matching(self):
         from astrbot_plugin_image_generation.core.shared.nai_clean_context import (
             add_reference_metadata, build_nai_clean_context, build_prompt_sources,

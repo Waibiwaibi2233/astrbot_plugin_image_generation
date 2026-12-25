@@ -18,10 +18,8 @@ from ..formatting.result import (
 from ..shared.constants import UNSPECIFIED_OPTION
 from ..shared.logging import log_prefix, safe_log_error_body, safe_log_text
 from ..shared.model_family import model_family_for
-from ..shared.nai_artist_pool import (
-    make_artist_plan, neutralize_unstable_artist_weights, recent_artists, validate_artist_plan,
-)
 from ..shared.nai_clean_context import add_reference_metadata
+from ..shared.nai_recipe_catalog import (assemble_recipe, compatible_recipe, fallback_recipe, recipe_for, recipe_summary, stabilize_numeric_suffix_weights)
 from .gpt_image_context import (
     append_reference_guidance, is_gpt_image_adapter, remove_reference_guidance,
 )
@@ -438,7 +436,7 @@ class GenerationExecutor:
             extra = getattr(adapter_config, "extra", {}) or {}
             original_negative = str(extra.get("negative_prompt") or "")
             quality_preset = str(extra.get("quality_preset") or "standard").strip().lower() or "standard"
-            persisted_artist_plan = (getattr(record, "nai_clean_context", None) or {}).get("artist_plan")
+            persisted_context = getattr(record, "nai_clean_context", None) or {}
             clean_context = add_reference_metadata(
                 nai_clean_context,
                 generator=active_generator,
@@ -507,6 +505,36 @@ class GenerationExecutor:
                     task_log=task_log,
                 )
                 return
+            # Every newly submitted NAI job has exactly one validated community recipe.
+            # Direct command/API or invalid planner output uses a local compatible fallback.
+            for old_key in ("artist_plan", "artist_categories", "artist_primary_category",
+                            "artist_character_style", "artist_character_style_source", "artist_count"):
+                clean_context.pop(old_key, None)
+            source_items = clean_context.get("sources") or []
+            raw_intent = next((str(x.get("text") or "") for x in source_items
+                               if isinstance(x, dict) and x.get("source") == "user_message"), "")
+            if not raw_intent:
+                raw_intent = next((str(x.get("text") or "") for x in source_items
+                                   if isinstance(x, dict) and x.get("source") in ("user", "upstream")), prompt)
+            prior_id = persisted_context.get("recipe_id")
+            try:
+                rid = compatible_recipe(prior_id or clean_context.get("recipe_id"), raw_intent)
+                if previous_clean_status in ("cleaned", "disabled") and (not prior_id or rid != prior_id):
+                    raise ValueError("legacy task lacks recipe snapshot")
+                selection_source = (persisted_context.get("recipe_selection_source")
+                                    or clean_context.get("recipe_selection_source") or "planned") if rid else "fallback"
+                if not rid:
+                    rid = fallback_recipe(raw_intent, nonce=task_id)
+                recipe = recipe_for(rid)
+                clean_context["recipe_id"] = rid
+                clean_context["recipe_selection_source"] = selection_source
+            except (ValueError, OSError, TypeError, KeyError) as exc:
+                await self._fail_before_generation(
+                    task_id, "NAI 画风配方无法读取或旧任务缺少配方，请重新提交任务",
+                    unified_msg_origin=unified_msg_origin, deliver_via_ai=deliver_via_ai,
+                    auto_send=auto_send, task_log=task_log,
+                )
+                return
             if previous_clean_status == "cleaned":
                 persisted_positive = str(
                     getattr(record, "cleaned_prompt", "") or ""
@@ -543,7 +571,14 @@ class GenerationExecutor:
                     "[ImageGen] NovelAI 沿用任务记录中已清洗的正负面词，跳过重复清洗"
                 )
             elif previous_clean_status == "disabled":
-                negative_prompt = original_negative
+                # Resume only a durable composed prompt; never add the same recipe twice.
+                prompt = str(getattr(record, "cleaned_prompt", "") or "")
+                negative_prompt = str(getattr(record, "cleaned_negative_prompt", "") or "")
+                if not prompt:
+                    await self._fail_before_generation(task_id, "NAI 配方拼装状态缺失，请重新提交",
+                        unified_msg_origin=unified_msg_origin, deliver_via_ai=deliver_via_ai,
+                        auto_send=auto_send, task_log=task_log)
+                    return
                 if not await _persist_nai_state_or_fail(
                     "确认沿用的参考上下文",
                     effective_reference_mode=reference_mode,
@@ -559,31 +594,8 @@ class GenerationExecutor:
                 ):
                     return
                 if self.nai_prompt_cleaner.is_enabled():
-                    try:
-                        if persisted_artist_plan is not None:
-                            artist_plan = validate_artist_plan(persisted_artist_plan)
-                        else:
-                            artist_plan = make_artist_plan(
-                                categories=clean_context.get("artist_categories"),
-                                primary_category=clean_context.get("artist_primary_category"),
-                                count=clean_context.get("artist_count"),
-                                character_style=clean_context.get("artist_character_style"),
-                                character_style_source=clean_context.get("artist_character_style_source"),
-                                recent=recent_artists(self.task_manager, record),
-                                explicit_prompt=prompt,
-                            )
-                        clean_context["artist_plan"] = artist_plan
-                    except Exception as exc:
-                        logger.warning(f"{task_log} NAI 画师候选库无效: {type(exc).__name__}")
-                        await self._fail_before_generation(
-                            task_id, "NAI 画师候选库读取或校验失败；已停止生图",
-                            unified_msg_origin=unified_msg_origin,
-                            deliver_via_ai=deliver_via_ai, auto_send=auto_send,
-                            task_log=task_log,
-                        )
-                        return
                     if not await _persist_nai_state_or_fail(
-                        "记录清洗中状态及本次画师候选",
+                        "记录清洗中状态及选中配方",
                         nai_clean_status="cleaning",
                         nai_clean_context=clean_context,
                     ):
@@ -609,7 +621,7 @@ class GenerationExecutor:
                             references=(clean_context or {}).get("references"),
                             sources=cleaner_sources,
                             target_canvas=resolved_target_canvas,
-                            artist_plan=artist_plan,
+                            recipe=recipe,
                         )
                     except Exception as exc:  # noqa: BLE001
                         nai_cleaned = None
@@ -665,16 +677,25 @@ class GenerationExecutor:
                             + safe_log_text("; ".join(nai_cleaned.warnings), 500)
                         )
                 else:
-                    # Only an explicit disabled switch allows raw prompt pass-through.
+                    # Cleaner-off still requires exactly one recipe. No additional LLM.
+                    try:
+                        prompt, negative_prompt = assemble_recipe(prompt, original_negative, recipe, quality_preset=quality_preset)
+                        from ..shared.nai_v5_tokenizer import get_nai_v5_token_counter, NAI_V5_FULL_TOKEN_LIMIT
+                        counter = get_nai_v5_token_counter()
+                        if max(counter.count(prompt), counter.count(negative_prompt)) > NAI_V5_FULL_TOKEN_LIMIT:
+                            raise ValueError("over token budget")
+                    except Exception:
+                        await self._fail_before_generation(task_id, "NAI 配方拼装或长度校验失败",
+                            unified_msg_origin=unified_msg_origin, deliver_via_ai=deliver_via_ai,
+                            auto_send=auto_send, task_log=task_log)
+                        return
                     if not await _persist_nai_state_or_fail(
-                        "记录清洗器停用状态",
-                        nai_clean_status="disabled",
+                        "记录清洗器停用后的配方拼装", nai_clean_status="disabled",
+                        cleaned_prompt=prompt, cleaned_negative_prompt=negative_prompt,
+                        nai_clean_context=clean_context,
                     ):
                         return
-                    negative_prompt = original_negative
-                    logger.info(
-                        "[ImageGen] NAI 提示词清洗器已显式停用，原生提示词直通"
-                    )
+                    logger.info("[ImageGen] NAI 清洗器已显式停用，已加载唯一配方")
         else:
             gpt_image = is_gpt_image_adapter(adapter_config)
             reference_guidance = ""
@@ -710,13 +731,26 @@ class GenerationExecutor:
             last_record = self._get_task_record(task_id)
             nai_meta = dict(getattr(last_record, "nai_cleaner_meta", {}) or {})
             nai_meta["sampling"] = novelai_sampling_settings()
-            guarded_prompt = neutralize_unstable_artist_weights(prompt)
+            nai_meta["recipe"] = recipe_summary(recipe, source=selection_source)
             weight_guard_changes = {}
-            if guarded_prompt != prompt:
-                prompt = guarded_prompt
+            # Last serialization boundary: preserve the intended numeric
+            # weight while ensuring digit-ending tags cannot be interpreted
+            # as another weight opener by the image backend.
+            safe_prompt = stabilize_numeric_suffix_weights(prompt)
+            safe_negative = stabilize_numeric_suffix_weights(str(negative_prompt or ""))
+            if safe_prompt != prompt or safe_negative != str(negative_prompt or ""):
+                prompt, negative_prompt = safe_prompt, safe_negative
                 weight_guard_changes["cleaned_prompt"] = prompt
-                nai_meta["artist_weight_guard"] = True
-                logger.info("[ImageGen] NAI 已中和已实测不稳定的画师权重")
+                nai_meta["numeric_suffix_guard"] = True
+                from ..shared.nai_v5_tokenizer import get_nai_v5_token_counter, NAI_V5_FULL_TOKEN_LIMIT
+                counter = get_nai_v5_token_counter()
+                if max(counter.count(prompt), counter.count(negative_prompt)) > NAI_V5_FULL_TOKEN_LIMIT:
+                    await self._fail_before_generation(
+                        task_id, "NAI 权重语法修复后超出提示词长度上限",
+                        unified_msg_origin=unified_msg_origin, deliver_via_ai=deliver_via_ai,
+                        auto_send=auto_send, task_log=task_log,
+                    )
+                    return
 
             if not await _persist_nai_state_or_fail(
                 "记录已发起生图请求",

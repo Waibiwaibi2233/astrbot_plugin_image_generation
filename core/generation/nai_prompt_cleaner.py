@@ -25,6 +25,7 @@ from ..shared.nai_artist_pool import (
     validate_output_artists, validate_prompt_emphasis, visual_prompt,
 )
 from ..shared.nai_clean_context import build_nai_clean_context
+from ..shared.nai_recipe_catalog import assemble_recipe, validate_recipe_emphasis, recipe_visual_profile
 from ..shared.nai_v5_tokenizer import (
     NAI_V5_FULL_TOKEN_LIMIT,
     NAIV5TokenizerUnavailable,
@@ -38,6 +39,32 @@ NAI_CLEANER_PROMPT_PATH = (
     Path(__file__).resolve().parent.parent / "prompts" / "nai_prompt_adapter.txt"
 )
 NAI_CLEANER_MAX_COMPRESSION_RETRIES = 1
+
+def render_recipe_cleaner_system(system_prompt: str) -> str:
+    # Keep unrelated reference/format/content policy sections precisely intact.
+    def section(heading):
+        match=re.search(r'(?ms)^'+re.escape(heading)+r'[^\n]*\n.*?(?=^#{2,3} |\Z)',system_prompt)
+        if not match: raise ValueError('missing original section: '+heading)
+        return match.group()
+    return """# NovelAI V5 Full 场景提示词清洗器（配方模式）
+## 1. 职责
+本次 recipe 已由前置规划器选定且唯一，并给出可选美术简报。本轮只把场景需求落实为正负提示词；程序负责加载原配方、分别拼装、跨段去重和语法/长度校验。不要再选画师、另选媒介、输出配方 ID、通用画质套词、复制配方艺术词或重调其权重。任何选择都不得改变用户明确意图。
+## 2. 输入及优先顺序
+positive 是上游描述，negative 是已知负向，quality_preset 是运行设置；recipe 是已选配方的视觉线索，tags、rendering_hints 表示相容媒介，deemphasized_media 表示配方抑制的媒介（不要主动强化）。sources 中 user_message/user 是真实需求，persona 用于相应角色固定身份，preset 是适用拍摄约束，upstream 是上游草稿，art_direction 与 composition_plan 是美术和景别建议。locked_tags、references 和 target_canvas 按实际用途处理。优先保留明确指定的人物身份、年龄、人数、服装、颜色、表情、动作及左右手、所持物、姿态方向、构图、文字和参考用途；区分明确约束与上游自主填充。始终采用 ACG，真人摄影式脸部或照片写实改为忠实于人物、动作、环境的动漫表现；动漫化半写实、2.5D、NPR 和其他非照片媒介均可。不要因角色未指定的特征自行改变已锁定身份。未指定细节可以根据简报自然补足，简报与原意冲突时原意优先。
+""" + section("### 3.1 target_canvas") + """
+## 3. 落实视觉简报
+将规划器的可见信息具体化成准确英文标签及需要的简洁英文描述；不重写美术方案，缺项才补充。优先主体、动作与对象的准确关系，然后是可见服装结构、发束、表情、支撑点、镜头、环境色和光源作用。保持人物可见范围，脸部特写突出脸、半身与膝上景有意裁切不等于错误；全身保留完整肢体和必要空间。对面部可见的普通成年角色，眼形自然清楚、虹膜和眼睑有层次、五官与所选媒介相容；成年不自动等于成熟气质。不把眼睛、身材、配饰或妆容做成固定模板。用户未指定时，服装、动作、光色和场景可以设计但彼此协调，不强塞道具、暖窗光、逆光、复杂背景、统一高光或无关细节。简洁赛璐璐与水彩留白同样是完整方案。明暗、色块、线条和材质服从选定媒介，不重复写泛化画质词。不把正常背景虚化或绘画纹理视为缺陷。recipe.tags/rendering_hints/observed_style 是只读美术选择信息，不是待翻译词表；尤其不得把半写实、厚涂、电影感、精致逐项转成正向套组。正向从主体、动作、场景开始。选定媒介由配方负责；除用户原话明确要求的必要媒介或色彩控制外，不另加抽象媒介词、渲染套词或画质宣传词。用实际可见的受光、边缘、纹理、色块等落实美术设计。保持动作与物体一一对应：例如左手举杯时桌上可以有空碟，却不得又写同一只杯子在桌上；人物位置、左右手、物件数量和参与关系不得因简报而冲突。若用户要求物体上的文字，确保承载文字的表面实际可见。
+## 4. 参考图
+""" + section("## 6. 参考图") + "\n" + """
+## 5. NAI 编码
+英文常用标签优先，人数用符合实际的 NAI 数量标签锚定（例如单名成年女性用 1girl, adult woman，两名成年女性用 2girls, adult women；保留年龄与人物归属，不写 2women 等非标准人数词）。复杂位置/动作关系可用简洁英文自然语言绑定主体。保留用户锁定的有效提示词和权重，自动补充的普通标签默认无权重；只给少数实际重点适度加权，不对所有模块加权。{tag} 增强，[tag] 减弱，n::tag:: 为数字强调；负数强调用于有明确目标的正向定向抑制。独立 negative 中 >1 增强排斥而非负数。正确闭合并分隔，避免随意使用 | 或混合画风。不得输出画师与画质套组。正负提示词分别输出，保留有不同作用范围的词。
+## 6. 负向
+配方已提供基础质量和风格负向，只补用户明确限制和本场景中有独立贡献的风险。根据可见手、脸、身体、双人互动、实际全身需求等选择少量缺陷控制；不要固定复制 lowres、worst quality 等通用串，不默认抑制 3D、半写实、水彩、平涂、留白、景深或强阴影；不要排斥明确要求的画风、文字、取景和角色特征。负向不得否定正向已写的可见内容；先修正正向中的重复物件或矛盾再写负向。脸部特写与半身不添加全身裁切负向。区分正常材质反射与塑料蜡像质感。不要为了填满负向而发明控制词。需要文字时去除与文字冲突的 no text 或意外文字限制。输出非空且针对性的 negative。
+""" + section("## 13. 多角色及文字渲染") + """
+## 7. 长度与输出
+最终 Base Prompt 约1471 token 的限制由程序依据实际合成内容和 tokenizer 校验。保留明确指定动作、物件、角色、景别、文字原文和锁定要求；压缩自动补充的冗余细节或重复近义表达。只输出合法 JSON：{"positive":"英文场景正向词","negative":"英文场景负向词","warnings":[]}。positive、negative 均为字符串，warnings 是字符串数组。仅真实不可解决冲突才记录警告。禁止 Markdown、代码围栏、额外字段、解释或思考过程。
+"""
+
 
 # Deliberately small set: exact visual controls, not arbitrary semantic
 # equivalence. This preflight runs only for model-cleaned prompts.
@@ -496,6 +523,7 @@ class NAIPromptCleaner:
         sources: list[dict[str, Any]] | None = None,
         target_canvas: dict[str, Any] | None = None,
         artist_plan: dict[str, Any] | None = None,
+        recipe: dict[str, Any] | None = None,
     ) -> NAIPromptCleanResult | None:
         """Clean a prompt for NAI V5.
 
@@ -555,7 +583,7 @@ class NAIPromptCleaner:
         try:
             if artist_plan is not None:
                 artist_plan = validate_artist_plan(artist_plan)
-            system_prompt = render_candidate_prompt(system_prompt, has_plan=artist_plan is not None)
+            system_prompt = render_recipe_cleaner_system(system_prompt) if recipe is not None else render_candidate_prompt(system_prompt, has_plan=artist_plan is not None)
         except (ValueError, OSError, TypeError, KeyError):
             return self._failure("NAI 画师候选库或模板无效；已停止生图")
         # Legacy direct cleaner calls retain their three-field payload.
@@ -596,7 +624,9 @@ class NAIPromptCleaner:
         }
         if clean_target_canvas is not None:
             user_payload["target_canvas"] = clean_target_canvas
-        if artist_plan is not None:
+        if recipe is not None:
+            user_payload["recipe"] = recipe_visual_profile(recipe)
+        if artist_plan is not None and recipe is None:
             user_payload["artist_plan"] = artist_plan
             mismatches = candidate_facet_mismatches(artist_plan)
             if mismatches:
@@ -712,16 +742,21 @@ class NAIPromptCleaner:
             result.positive = preserve_explicit_adult_age(
                 result.positive, sources, references=references, locked_tags=locked_tags,
             )
-            artist_error = validate_output_artists(result.positive, validation_plan)
+            artist_error = None if recipe is not None else validate_output_artists(result.positive, validation_plan)
             syntax_error = None
             for field, value in (("positive", result.positive), ("negative", result.negative)):
-                error = validate_prompt_emphasis(value)
+                error = validate_recipe_emphasis(value) if recipe is not None else validate_prompt_emphasis(value)
                 if error:
                     syntax_error = f"{field}：{error}"
                     break
-            validation_error = artist_error or syntax_error or validate_tested_artist_weight(
-                result.positive, validation_plan
+            validation_error = artist_error or syntax_error or (
+                None if recipe is not None else validate_tested_artist_weight(result.positive, validation_plan)
             ) or validate_visual_conflicts(result.positive, result.negative)
+            if recipe is not None and not validation_error:
+                try:
+                    result.positive, result.negative = assemble_recipe(result.positive, result.negative, recipe, quality_preset=preset)
+                except ValueError:
+                    validation_error = "配方与场景合成后的权重语法无效"
             if validation_error:
                 # Use the existing one-retry budget, including compression.
                 # Never send a malformed result or silently rewrite weights.
@@ -729,7 +764,7 @@ class NAIPromptCleaner:
                     retry_reason = "validation"
                     compression_hint = (
                         "\n\n[校验重试要求] 上次输出未通过本地校验："
-                        f"{validation_error}。保留原始需求、指定画师、指定文字及本次候选池，"
+                        f"{validation_error}。保留原始需求、指定文字及本次有效配方或旧候选池，"
                         "重新输出完整合法 JSON。不必为了通过校验而改变正常美术权重。"
                     )
                     continue

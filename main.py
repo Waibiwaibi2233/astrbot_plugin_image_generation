@@ -340,6 +340,8 @@ class ImageGenerationPlugin(CommandHandlerMixin, Star):
                 continue
             params = copy.deepcopy(tool.parameters)
             fields = ("artist_categories", "artist_primary_category", "artist_character_style", "artist_character_style_source")
+            if is_nai:
+                fields += ("artist_count", "style")
             if is_gpt_image:
                 fields += ("artist_count", "outfit_reference_images", "outfit_reference_from_context",
                            "outfit_reference_strength", "reference_mode")
@@ -350,7 +352,7 @@ class ImageGenerationPlugin(CommandHandlerMixin, Star):
             params["required"] = [k for k in params.get("required", []) if k not in fields]
             if is_nai:
                 mode_notice = (
-                    "【当前会话生图适配器为 NovelAI】插件自主规划拍法、画幅及美术方向、人物视觉偏好。"
+                    "【当前会话生图适配器为 NovelAI】插件自主规划拍法、画幅、美术方案并选出唯一画风配方。"
                     "除非用户明确提出，不需要填写画风、预设、画幅。画面描述以用户意图及必要可见内容为主，不堆通用质量、材质或光效套词。不得切换模型。"
                 )
             else:
@@ -373,7 +375,7 @@ class ImageGenerationPlugin(CommandHandlerMixin, Star):
                     )
                 params["properties"]["prompt"]["description"] = (
                     "自然语言忠实传达主体、动作、明确人物设定、场景和用户要求。简短需求可直接用用户原话或等义短句；仅补理解画面、承接明确上下文所必需的信息。未指定角色造型、服装、配色、镜头、光照、配饰及背景道具由插件自主设计，不预先填充；"
-                    "用户指定画风、光影、材质或原生标签时忠实保留，未指定的美术表现由插件规划和清洗器完成。不要机械套用游戏CG、2.5D、"
+                    "用户指定画风、光影、材质或原生标签时忠实保留，未指定的美术表现由下游规划器与所选配方完成。不自行选择画师或拼接画风串。不要机械套用游戏CG、2.5D、"
                     "精致插画、电影光、画质词串或画师组合；一般高清要求不等于指定媒介。不改变用户核心意图。仅明确GIF时追加 gif。"
                 )
             if is_gpt_image:

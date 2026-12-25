@@ -20,6 +20,7 @@ from .options import normalize_tool_bool
 from .reference_collector import normalize_string_items
 from .gpt_image_context import normalize_gpt_operation, resolve_gpt_operation
 from .nai_art_direction import strip_upstream_art_bundle
+from ..shared.nai_recipe_catalog import normalize_recipe_id, compatible_recipe, fallback_recipe, render_recipe_index
 
 GPT_IMAGE_PLANNER_MODEL = "deepseek-flash"
 
@@ -59,6 +60,17 @@ visual_brief 是简短、具体的原创美术分解方案，不是最终提示�
 framing 为可选景别建议：face_closeup（面部特写）、bust（胸像/肩部以上）、waist_up（半身/腰以上）、knee_up（膝上景）、full_body（完整人物）、wide（环境或远景），或 null。景别不是画幅。普通单人、人物本身是主要视觉目的且用户未指定景别时，优先由画面信息选择人物占比高的特写、胸像、半身或膝上景，确保五官、发束、表情及可见服饰结构可读。坐沙发、窗边等姿态需适当保留可见支撑关系和少量场景，不默认全身；需要完整服装、全身动作、多人互动、环境叙事、立绘及用户明确景别时，选择足够范围，不强行拉近。无人物或角色不是重点可 null/wide。不得因为竖图默认 full_body，也不额外添加未指定的全身姿势。
 返回键 preset, aspect_ratio, style, artist_categories, artist_primary_category, artist_character_style, artist_character_style_source, artist_count, visual_brief, framing。
 """
+NAI_RECIPE_GUIDE = """
+本轮 NAI 美术选择采用本地社区配方库。你必须选择且只能选择一个 recipe_id（目录中存在的编号），不能选择画师、画师数量、多个配方或自行混合配方。配方目录中的短标签及渲染线索只用于理解视觉表现；它们不是人物、动作、题材或参考身份要求。用户明确指定画风、颜色、人物、动作和构图优先，选择最相容的配方。本次场景最匹配优先；recent_recipe_ids 只是近期已用配方的软提示，若有同样相容的候选可换一种，不为了轮换牺牲用户要求。所有配方按适配度选择，不为索引顺序或曾举例的预设设固定优先级。普通人物是视觉主角且用户没有明确媒介时，优先从带体积材质标记且有精致、光影等特点的配方里选择；尤其人物占比较大时避免默认薄平涂、轻漫画取向。主体简单不等于图像单薄。整体形体、五官清晰度、发束与衣物层次优先；清新、赛璐璐、水彩、厚涂和三渲二均允许，不能统一成一种效果。单女特化配方不可用于明确男性、多人、无人物任务。按本次许可的可见画面进行造型、镜头、光色、环境设计，不重新发明画师配比或画质词串，配方由程序原样加载其对应美术部分。style 固定 null。
+返回键 preset, aspect_ratio, style, recipe_id, visual_brief, framing。
+"""
+def _nai_recipe_system():
+    # These are the specific obsolete schema/selection lines, not general
+    # content processing instructions or locally added custom lines.
+    lines = [line for line in NAI.splitlines() if not line.startswith(("artist_count：", "artist_character_style 独立", "返回键 preset, aspect_ratio, style, artist_categories"))]
+    result = "\n".join(lines) + "\n" + NAI_RECIPE_GUIDE + "\n[配方索引]\n" + render_recipe_index()
+    return result.replace("style 通常 null；只有用户明确指定现有旧画风档位才选它。\n", "") + '\n明确指定媒介时，优先选择索引中直接标注该媒介且与主体相容的配方（如水彩不等于仅淡彩，赛璐璐不等于泛化二次元，黑白漫画不等于厚涂）；不能以默认体积材质优先级覆盖明确媒介。明确清新、可爱等取向也优先匹配相应标签，再考虑其他视觉线索。简报只在不冲突时补充，已指定物件/动作不可在另一位置再次出现；指定物体文字时使其承载表面可见。'
+
 GPT = """
 style 从可用画风档位中选择或 null。用户指定库内画风用对应档位；库外风格（如水彩）保持自由描述，style=null。保留原图画风的编辑或表情包不套画风。普通新图依据画面选择，机器人自拍没有任何线索时可用柔和 2.5D；不要默认覆盖其他角色的美术方向。
 operation 选择 generate（全新画面）、reference（借鉴参考图的身份/姿势/服装/风格等另画新图）、edit（基于用户已有底图进行修改）、composite（将多个图的指定元素合成或替换人物身份）。没有用户参考时选 generate；有参考并不必然是 edit。明确局部改图优先保留原图未要求改变的内容；未指定新拍法、新画风或画幅时，edit 的 preset、style、aspect_ratio 均为 null，程序依据实际底图处理；明确要求改变该属性则按明确要求选择。不要将服装或画风参考误当编辑底图，也不要填虚构的图像编号。
@@ -118,7 +130,7 @@ def explicit_style(user_message: str) -> str | None:
 
 
 def validate_plan(raw: Any, *, nai: bool, presets: list[str], subject: str,
-                  diagnostics: list[str] | None = None) -> dict[str, Any] | None:
+                  diagnostics: list[str] | None = None, recipe_mode: bool = False) -> dict[str, Any] | None:
     def reject(code: str) -> None:
         if diagnostics is not None:
             diagnostics.append(code)
@@ -127,7 +139,7 @@ def validate_plan(raw: Any, *, nai: bool, presets: list[str], subject: str,
     if not isinstance(raw, dict):
         return reject("not_object")
     preset = raw.get("preset")
-    # Only discard an exact unavailable personal preset. Keep the
+    # Only discard an exact unavailable persona-specific preset. Keep the
     # rest of an otherwise valid plan; never accept an unknown preset.
     if preset in PERSONAL_CAMERA_PRESETS and (
         str(subject or "").strip().lower() != "self" or preset not in presets
@@ -145,24 +157,28 @@ def validate_plan(raw: Any, *, nai: bool, presets: list[str], subject: str,
         return reject("missing_required_keys")
     result = {"preset": preset, "aspect_ratio": ratio, "style": style}
     if nai:
-        cats_raw = raw.get("artist_categories")
-        cats = normalize_categories(cats_raw)
-        if not isinstance(cats_raw, list) or not 1 <= len(cats_raw) <= 3 or len(cats) != len(cats_raw):
-            return reject("invalid_artist_categories")
-        # Appearance is a soft optional dimension: preserve a valid art
-        # direction even if the model omits its preference or source enum.
-        # Only the exact explicit value may gain the explicit quota.
-        source = raw.get("artist_character_style_source")
-        raw_facets = raw.get("artist_character_style")
-        facets = normalize_character_style(raw_facets) if str(subject or "").strip().lower() != "none" else {}
-        source = source if source in ("explicit", "inferred") else "inferred"
-        result.update(
-            artist_categories=cats,
-            artist_primary_category=normalize_primary_category(raw.get("artist_primary_category"), cats),
-            artist_character_style=facets,
-            artist_character_style_source=normalize_character_style_source(source) if facets else "inferred",
-            artist_count=normalize_count(raw.get("artist_count")),
-        )
+        if recipe_mode:
+            result["recipe_id"] = normalize_recipe_id(raw.get("recipe_id"))
+            result["style"] = None
+        else:
+            cats_raw = raw.get("artist_categories")
+            cats = normalize_categories(cats_raw)
+            if not isinstance(cats_raw, list) or not 1 <= len(cats_raw) <= 3 or len(cats) != len(cats_raw):
+                return reject("invalid_artist_categories")
+            # Appearance is a soft optional dimension: preserve a valid art
+            # direction even if the model omits its preference or source enum.
+            # Only the exact explicit value may gain the explicit quota.
+            source = raw.get("artist_character_style_source")
+            raw_facets = raw.get("artist_character_style")
+            facets = normalize_character_style(raw_facets) if str(subject or "").strip().lower() != "none" else {}
+            source = source if source in ("explicit", "inferred") else "inferred"
+            result.update(
+                artist_categories=cats,
+                artist_primary_category=normalize_primary_category(raw.get("artist_primary_category"), cats),
+                artist_character_style=facets,
+                artist_character_style_source=normalize_character_style_source(source) if facets else "inferred",
+                artist_count=normalize_count(raw.get("artist_count")),
+            )
         framing = raw.get("framing")
         if isinstance(framing, str) and framing in NAI_FRAMINGS:
             result["framing"] = framing
@@ -264,7 +280,9 @@ class ImagePlanner:
             "has_reference": bool(normalize_string_items(arguments.get("reference_images"))) or normalize_tool_bool(arguments.get("use_context_images")),
             "has_outfit_reference": bool(normalize_string_items(arguments.get("outfit_reference_images"))) or normalize_tool_bool(arguments.get("outfit_reference_from_context")),
         }
-        planner_system = COMMON + (CATEGORY_GUIDE + NAI if nai else GPT)
+        if nai:
+            data["recent_recipe_ids"] = [rid for rid in (arguments.get("_recent_recipe_ids") or []) if isinstance(rid,str) and normalize_recipe_id(rid)][:5]
+        planner_system = COMMON + (_nai_recipe_system() if nai else GPT)
         if not personal_camera_allowed:
             planner_system += (
                 "\n本次主体不是机器人本人。自拍、他拍、对镜自拍是机器人专用配置，"
@@ -329,13 +347,13 @@ class ImagePlanner:
                             parsed = json.loads(content)
                             json_state = "object" if isinstance(parsed, dict) else "not_object"
                             if isinstance(parsed, dict):
-                                known_fields = ("preset", "aspect_ratio", "style", "artist_categories",
+                                known_fields = ("preset", "aspect_ratio", "style", "recipe_id", "artist_categories",
                                                 "artist_primary_category", "artist_character_style",
                                                 "artist_character_style_source", "artist_count",
                                                 "visual_brief", "framing", "operation")
                                 present = ",".join(k for k in known_fields if k in parsed) or "-"
                             result = validate_plan(parsed, nai=nai, presets=presets, subject=subject,
-                                                   diagnostics=issues if nai else None)
+                                                   diagnostics=issues if nai else None, recipe_mode=nai)
                         except (json.JSONDecodeError, KeyError, IndexError, TypeError, ValueError):
                             result = None
                         if nai and result is None:
@@ -350,6 +368,10 @@ class ImagePlanner:
                                 attempt + 1, finish, refusal, content_state, json_state, present, issue,
                             )
                     if result is not None:
+                        if nai:
+                            rid = compatible_recipe(result.get("recipe_id"), user_message + "\n" + prompt, subject)
+                            result["recipe_selection_source"] = "planned" if rid else "fallback"
+                            result["recipe_id"] = rid or fallback_recipe(user_message + "\n" + prompt, subject, str(arguments.get("subject") or ""), preferred=data.get("recent_recipe_ids"))
                         self.failure_reason = ""
                         return result
                 self.failure_reason = "invalid_plan"
@@ -400,6 +422,13 @@ def merge_plan(arguments: dict[str, Any], plan: dict[str, Any], *, nai: bool, us
     else:
         _, denied = _style_mentions(user_message)
         result["style"] = plan.get("style") if plan.get("style") not in denied else None
+    if nai and "recipe_id" in plan:
+        result["recipe_id"] = plan["recipe_id"]
+        result["recipe_selection_source"] = plan.get("recipe_selection_source", "planned")
+        result["style"] = None
+        for field in ("artist_categories", "artist_primary_category", "artist_character_style", "artist_character_style_source", "artist_count"):
+            result.pop(field, None)
+        return result
     if nai and normalize_count(result.get("artist_count")) is None and plan.get("artist_count") is not None:
         result["artist_count"] = plan["artist_count"]
     if nai and normalize_count(result.get("artist_count")) != 0:

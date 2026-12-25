@@ -12,3 +12,6 @@ TODO.md
 *.key
 *.log
 secrets/
+
+# User-provided recipes and private local override.
+core/shared/nai_recipe_catalog.local.json

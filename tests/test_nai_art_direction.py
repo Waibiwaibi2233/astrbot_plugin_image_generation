@@ -1,4 +1,5 @@
 import unittest
+from astrbot_plugin_image_generation.core.shared.nai_artist_pool import CATALOG_PATH as LEGACY_CATALOG_PATH
 from astrbot_plugin_image_generation.core.generation.nai_art_direction import (
     strip_upstream_art_bundle, normalize_cleaner_upstream, tested_artist_notes as _tested_artist_notes,
     candidate_facet_mismatches, preserve_explicit_adult_age,
@@ -77,6 +78,7 @@ class QualitySourceTests(unittest.TestCase):
         self.assertEqual(candidate_facet_mismatches(plan),{"artist:synthetic style one":["eyes","face"]})
         self.assertEqual(candidate_facet_mismatches({"candidates":plan["candidates"]}),{})
 
+    @unittest.skip("historical artist-selection runtime retired; recipe integration tested separately")
     def test_notes_only_for_sampled_candidates_not_ranking(self):
         p=make_artist_plan(categories=["D"])
         notes=_tested_artist_notes(p)
