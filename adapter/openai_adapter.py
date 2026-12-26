@@ -221,7 +221,13 @@ class OpenAIAdapter(BaseImageAdapter):
             error_detail = safe_log_error_body(e) or type(e).__name__
             if received_success:
                 return self._unusable_result(error_detail)
-            return GenerationResult(error=error_detail)
+            # Connection establishment failed before reaching the provider only
+            # for a definite connector error. A timeout/disconnect after POST
+            # may already have submitted the paid generation.
+            retry_allowed = isinstance(e, aiohttp.ClientConnectorError)
+            if not retry_allowed:
+                error_detail = f"请求状态不确定（{type(e).__name__}），为避免重复提交已停止自动重试，请先检查结果。"
+            return GenerationResult(error=error_detail, retry_allowed=retry_allowed)
 
     async def _read_stream_response(
         self, response: aiohttp.ClientResponse, task_id: str | None
@@ -530,7 +536,7 @@ class OpenAIAdapter(BaseImageAdapter):
 
     @staticmethod
     def _unusable_result(detail: str) -> GenerationResult:
-        return GenerationResult(error=f"{_COMPLETED_REQUEST_ERROR}：{detail}")
+        return GenerationResult(error=f"{_COMPLETED_REQUEST_ERROR}：{detail}", retry_allowed=False)
 
     def _is_retryable_error(self, error: str) -> bool:
         """Avoid resubmitting a generation whose result is already unusable."""

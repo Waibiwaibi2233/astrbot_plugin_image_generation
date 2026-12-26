@@ -84,7 +84,7 @@ class PromptCleaner:
                     text = await response.text()
                     if response.status != 200:
                         logger.debug(
-                            f"[ImageGen] 清洗器 HTTP {response.status}: {text[:160]}"
+                            f"[ImageGen] 清洗器 HTTP {response.status}"
                         )
                         return ""
                     return self._parse(text)
@@ -99,7 +99,7 @@ class PromptCleaner:
                 return None
             return cleaned
         except Exception as exc:
-            logger.debug(f"[ImageGen] 提示词清洗失败: {type(exc).__name__}: {exc}")
+            logger.debug(f"[ImageGen] 提示词清洗失败: {type(exc).__name__}")
             return None
 
     @staticmethod
@@ -126,20 +126,24 @@ class PromptCleaner:
             except Exception:
                 pass
         parts: list[str] = []
+        completed = False
         for line in text.splitlines():
             if not line.startswith("data: "):
                 continue
             payload = line[6:].strip()
             if payload == "[DONE]":
+                completed = True
                 break
             try:
                 data = json.loads(payload)
                 first = data.get("choices", [{}])[0]
                 if first.get("finish_reason") in {"length", "content_filter", "tool_calls"}:
                     return ""
+                if first.get("finish_reason") == "stop":
+                    completed = True
                 content = first.get("delta", {}).get("content", "")
                 if isinstance(content, str):
                     parts.append(content)
             except Exception:
                 continue
-        return "".join(parts)
+        return "".join(parts) if completed else ""

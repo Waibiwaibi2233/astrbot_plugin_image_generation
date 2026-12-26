@@ -169,7 +169,7 @@ class ImageGenerationServiceImpl(ImageGenerationService):
             code=PublicAPIResultCode.from_task_status(record.status.value).value,
             message=record.error or record.message or record.status_label,
             task_id=normalized_task_id,
-            paths=list(record.result_paths),
+            paths=[],
             error=record.error,
         )
 
@@ -256,7 +256,7 @@ class ImageGenerationServiceImpl(ImageGenerationService):
             reference_image_count=record.reference_image_count,
             aspect_ratio=record.aspect_ratio,
             resolution=record.resolution,
-            result_paths=list(record.result_paths),
+            result_paths=list(record.result_paths) if record.status.value == "succeeded" else [],
             error=record.error,
             message=record.message,
             created_at=record.created_at.isoformat(),

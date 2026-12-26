@@ -92,7 +92,7 @@ class BackgroundTaskMixin:
                 if (
                     preserve_active_tasks
                     and record
-                    and record.status != GenerationTaskStatus.CANCELLING
+                    and record.status in {GenerationTaskStatus.QUEUED, GenerationTaskStatus.RUNNING}
                 ):
                     record.status = GenerationTaskStatus.QUEUED
                     record.message = "等待插件重载后恢复"
@@ -208,6 +208,7 @@ class GenerationQueueRunnerMixin:
                             or len(self._generation_workers)
                             > self._generation_worker_target_count
                         ):
+                            self._generation_workers.discard(asyncio.current_task())
                             break
                         continue
                     await self._run_generation_queue_item(queue_item)
@@ -230,6 +231,8 @@ class GenerationQueueRunnerMixin:
         except asyncio.CancelledError:
             return
         if exc:
+            if not self._generation_workers and not self._generation_shutdown:
+                self._accepting_generation_tasks = False
             logger.error(
                 f"{LOG} 生图任务 worker 异常结束: {_task_name(task.get_name())}: {safe_log_error_body(exc)}",
                 exc_info=(type(exc), exc, exc.__traceback__),
@@ -260,8 +263,8 @@ class GenerationQueueRunnerMixin:
             )
             return
 
-        self.mark_generation_task_running(queue_item.task_id)
         try:
+            self.mark_generation_task_running(queue_item.task_id)
             coro = queue_item.coro_factory()
         except Exception as exc:
             self.mark_generation_task_failed(
@@ -282,7 +285,7 @@ class GenerationQueueRunnerMixin:
         self._running_generation_tasks.add(task)
         task.add_done_callback(self._running_generation_tasks.discard)
         task.add_done_callback(
-            functools.partial(self._on_generation_task_done, queue_item.task_id)
+            functools.partial(self._on_generation_task_done, queue_item.task_id, coro=coro)
         )
         try:
             await task
@@ -316,7 +319,7 @@ class GenerationQueueRunnerMixin:
             if (
                 self.is_preserving_active_tasks_for_reload()
                 and record
-                and record.status != GenerationTaskStatus.CANCELLING
+                and record.status in {GenerationTaskStatus.QUEUED, GenerationTaskStatus.RUNNING}
             ):
                 for item in record.items.values():
                     if item.status == GenerationTaskItemStatus.RUNNING:
@@ -333,10 +336,14 @@ class GenerationQueueRunnerMixin:
                 exc_info=True,
             )
 
-    def _on_generation_task_done(self, task_id: str, _task: asyncio.Task) -> None:
-        """Detach asyncio task references when a generation task finishes."""
+    def _on_generation_task_done(self, task_id: str, _task: asyncio.Task, *, coro=None) -> None:
+        """Detach task; a cancellation before coroutine entry still settles."""
+        if inspect.iscoroutine(coro) and inspect.getcoroutinestate(coro) == inspect.CORO_CREATED:
+            coro.close()
         if record := self._generation_tasks.get(task_id):
             record.task = None
+            if _task.cancelled() and record.status == GenerationTaskStatus.CANCELLING:
+                self.mark_generation_task_cancelled(task_id)
 
 
 GenerationTaskCallback = Callable[[GenerationTaskRecord], Any]

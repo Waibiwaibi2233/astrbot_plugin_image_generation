@@ -401,6 +401,7 @@ def _skip_frame_mention(raw: str, start: int, end: int) -> bool:
         or _FRAME_REFERENCE_RE.search(before)
         or _FRAME_TIME_BEFORE_RE.search(before)
         or _FRAME_TIME_AFTER_RE.match(after)
+        or re.search(r"(?:比分|比例尺|计分|分数|成绩|时钟)\s*[:：]?\s*$", before)
     )
 
 
@@ -421,6 +422,8 @@ def detect_explicit_canvas_request(text: str) -> tuple[dict[str, str | None], st
         for term in terms:
             for match in re.finditer(re.escape(term), raw):
                 if _skip_frame_mention(raw, match.start(), match.end()):
+                    continue
+                if term == "正方形" and re.match(r"(?:的)?[^，。；、\s]{1,8}", raw[match.end():]) and not re.match(r"(?:的)?(?:画幅|构图|图片|图像|海报|画面|比例|尺寸|图)",raw[match.end():]):
                     continue
                 orientations.add(orientation)
     orientation = next(iter(orientations)) if len(orientations) == 1 else None

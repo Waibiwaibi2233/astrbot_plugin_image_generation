@@ -35,7 +35,7 @@ def _parts(prompt:str):
         c=text[i]
         if c=="\\" and i+1<len(text):
             buf+=text[i:i+2];i+=2;continue
-        m=_NUMBER.match(text,i) if not buf.strip() else None
+        m=_NUMBER.match(text,i) if weight is None and not buf.strip() else None
         if m:
             flush();weight=m.group(1);level=0;i=m.end();continue
         if text.startswith("::",i):
@@ -53,7 +53,10 @@ def _tag_text(item):
     t,w,l=item
     if l>0:t="{"*l+t+"}"*l
     elif l<0:t="["*(-l)+t+"]"*(-l)
-    return f"{w}::{t}::" if w is not None else t
+    if w is None:return t
+    # A standalone number is literal tag data when inside an active scope.
+    if re.fullmatch(r"[+-]?(?:\d+(?:\.\d+)?|\.\d+)",t):t+=","
+    return f"{w}::{t}::"
 
 def validate_recipe_emphasis(prompt:str)->str|None:
     """Explicit numeric weight must begin a tag, not end a year or artist name."""
@@ -65,9 +68,8 @@ def validate_recipe_emphasis(prompt:str)->str|None:
             if ch=="\\" and i+1<len(segment):i+=2;continue
             if segment.startswith("::",i):
                 prefix=segment[boundary:i].strip()
-                opener=bool(re.fullmatch(r"[+-]?(?:\d+(?:\.\d+)?|\.\d+)",prefix))
+                opener=not numeric and bool(re.fullmatch(r"[+-]?(?:\d+(?:\.\d+)?|\.\d+)",prefix))
                 if opener:
-                    if numeric:return "unclosed numeric emphasis"
                     numeric=True
                 else:
                     if not numeric and not level:return "orphan emphasis closer"
@@ -155,7 +157,7 @@ def recipe_visual_profile(r:dict)->dict:
 
 def _avoid_female(prompt:str,subject:str="")->bool:
     s=str(prompt or "").casefold()
-    return subject=="none" or bool(re.search(r"\b(?:1boy|[2-9]boys?|[2-9]girls?|multiple people|male protagonist|adult man|no humans)\b|男性|男生|男人|男孩|男主|两人|二人|多人|三人|两个|无人物|无人|没有人物|纯风景|纯景物",s))
+    return subject=="none" or bool(re.search(r"\b(?:1boy|[2-9]boys?|[2-9]girls?|multiple people|male protagonist|adult man|no humans)\b|男性|男生|男人|男孩|男主|两人|二人|多人|三人|两(?:个|位|名)(?:成年)?(?:女[生性孩人]|男[生性孩人]|人物|人)|无人物|无人|没有人物|纯风景|纯景物",s))
 
 def compatible_recipe(value:Any,prompt:str,subject:str="")->str|None:
     rid=normalize_recipe_id(value)
@@ -164,7 +166,13 @@ def compatible_recipe(value:Any,prompt:str,subject:str="")->str|None:
 
 def fallback_recipe(prompt:str,subject:str="",nonce:str="",preferred:Any=None)->str:
     s=str(prompt or "").casefold()
-    requested={tag for tag,terms in _STYLE_HINTS.items() if any(t.casefold() in s for t in terms)}
+    def affirmatively_mentioned(term):
+        for match in re.finditer(re.escape(term.casefold()),s):
+            prefix=s[max(0,match.start()-20):match.start()]
+            if not re.search(r"(?:不要|不想要|不使用|不用|避免|拒绝|别用|别|非|\bno|\bnot|\bwithout|\bavoid)\s*(?:任何|采用|使用|做成|是|a |the )?\s*$",prefix):
+                return True
+        return False
+    requested={tag for tag,terms in _STYLE_HINTS.items() if any(affirmatively_mentioned(t) for t in terms)}
     avoid=_avoid_female(prompt,subject)
     rows=[r for r in load_recipes().values() if not (avoid and r.get("female_specialized"))]
     if not rows:raise ValueError("no compatible recipe")
@@ -231,10 +239,17 @@ def _merge_side(scene:str,preset:str,*,positive:bool,explicit_text:bool=False)->
     literal=scene[m.start():] if m else ""
     # If user needs literal text, omit only the render-time no-text control, not
     # the source recipe. Keep the source's ordered internal duplicates.
+    def blocks_text(item):
+        t,w,_=item
+        if not explicit_text:return False
+        key=_canonical(t);v=float(w) if w is not None else 1.0
+        active=(positive and v>0) or (not positive and v<0)
+        suppressed=(positive and v<0) or (not positive and v>0)
+        return (key=="no text" and active) or (key=="text" and suppressed)
     if explicit_text:
-        blocked={"no text","text"} if not positive else {"no text"}
-        # negative text would oppose explicit requested text
-        preset=", ".join(_tag_text(x) for x in _parts(preset) if _canonical(x[0]) not in blocked)
+        parts=_parts(preset)
+        if any(blocks_text(x) for x in parts):
+            preset=", ".join(_tag_text(x) for x in parts if not blocks_text(x))
     recipe_tags={_canonical(t) for t,_,_ in _parts(preset)}
     # Character caption separator is retained. Dedup within the BASE/CAPTION
     # portions with no flattening across the literal text suffix.
@@ -243,7 +258,7 @@ def _merge_side(scene:str,preset:str,*,positive:bool,explicit_text:bool=False)->
         tags=[]
         for item in _parts(segment):
             key=_canonical(item[0])
-            if key in recipe_tags or key.startswith("artist:") or (explicit_text and not positive and key in {"text","no text"}):
+            if key in recipe_tags or key.startswith("artist:") or blocks_text(item):
                 continue
             tags.append(_tag_text(item))
         sections.append(", ".join(tags))
@@ -272,27 +287,40 @@ def assemble_recipe(positive:str,negative:str,recipe:dict,*,quality_preset:str="
     return p,n
 
 def stabilize_numeric_suffix_weights(prompt:str)->str:
-    """Preserve actual weight and disambiguate a numeric suffix from the close.
+    """Disambiguate only an actually adjacent digit and numeric closing marker.
 
-    Matched-seed V5 requests reproduced corruption for numeric weights whose
-    tag ends in a digit immediately before the closing :: (e.g. years and
-    artist names). A comma *inside* the scope before :: fixes the ambiguity.
-    This is a syntax normalization, not a new quality preset or weight cap.
+    Preserve original grouped emphasis, internal commas, literals, and valid
+    space-delimited closes. Same-seed tests verified comma AND space variants
+    avoid V5 noise whereas digit:: can corrupt. The separator is not a change
+    to the intended weight. Never alter a literal Text: suffix.
     """
     m=_TEXT.search(prompt)
     visual=prompt[:m.start()] if m else prompt
     literal=prompt[m.start():] if m else ""
-    parsed=[_parts(segment) for segment in visual.split("|")]
-    if not any(w is not None and l==0 and re.search(r"[0-9]$",t)
-               for section in parsed for t,w,l in section):
-        return prompt
-    def emit(item):
-        t,w,l=item
-        if w is not None and l==0 and re.search(r"[0-9]$",t):
-            return f"{w}::{t},::"
-        return _tag_text(item)
-    safe=" | ".join(", ".join(emit(x) for x in section) for section in parsed)
-    return (safe+(" "+literal if literal else "")).strip()
+    def fix(segment:str)->str:
+        out=[];last=0;i=0;boundary=0;numeric=False;level=0
+        while i<len(segment):
+            ch=segment[i]
+            if ch=="\\" and i+1<len(segment):i+=2;continue
+            if segment.startswith("::",i):
+                prefix=segment[boundary:i].strip()
+                opening=bool(re.fullmatch(r"[+-]?(?:\d+(?:\.\d+)?|\.\d+)",prefix)) and not numeric
+                if opening:
+                    numeric=True
+                    level=0
+                else:
+                    if numeric and i and segment[i-1].isdigit():
+                        out.append(segment[last:i]);out.append("," if re.fullmatch(r"[+-]?(?:\d+(?:\.\d+)?|\.\d+)",prefix) else " ");last=i
+                    numeric=False;level=0
+                i+=2;boundary=i
+                continue
+            if ch in ",，\n\r":boundary=i+1
+            if ch in "{]":level+=1
+            if ch in "}[":level-=1
+            i+=1
+        out.append(segment[last:])
+        return "".join(out)
+    return "|".join(fix(segment) for segment in visual.split("|"))+literal
 
 def guard_empirical_recipe_weights(prompt:str,recipe_id:str|None=None)->str:
     """Compatibility alias; V6.1 no longer changes any recipe artist weight."""

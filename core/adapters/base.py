@@ -404,7 +404,7 @@ class BaseImageAdapter(abc.ABC):
 
             attempt_result = await self._generate_once(request)
             if isinstance(attempt_result, GenerationResult):
-                if attempt_result.images is not None:
+                if attempt_result.images is not None or not attempt_result.retry_allowed:
                     return attempt_result
                 err = attempt_result.error
             else:

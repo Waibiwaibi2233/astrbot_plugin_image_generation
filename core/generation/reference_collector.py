@@ -179,6 +179,7 @@ def extract_latest_user_context_images(
     messages: Any,
     *,
     message_limit: int = MAX_CONTEXT_IMAGE_SCAN_MESSAGES,
+    required_sender_id: str = "",
 ) -> list[str]:
     """Return image references from the latest recent image-bearing user message."""
     if (
@@ -204,6 +205,10 @@ def extract_latest_user_context_images(
         )
         if role != "user":
             continue
+        if required_sender_id:
+            sender = message.get("sender_id") if isinstance(message, dict) else getattr(message, "sender_id", None)
+            if str(sender or "").strip() != required_sender_id:
+                continue
         content = (
             message.get("content")
             if isinstance(message, dict)

@@ -1,7 +1,7 @@
 name: astrbot_plugin_image_generation
 display_name: 通用生图（社区增强版）
 desc: 基于 Railgun19457 原项目的非官方增强版，支持多供应商、文生图、图生图、LLM 工具调用、预设/人设、任务队列、限流、历史记录和安全审核。
-version: v2.2.3+community.5
+version: v2.2.3+community.6
 author: Railgun19457（原作者） / Waibiwaibi2233（社区维护）
 repo: https://github.com/Waibiwaibi2233/astrbot_plugin_image_generation
 category: media

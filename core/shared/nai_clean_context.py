@@ -22,7 +22,12 @@ from .nai_reference import (
 def _text(value: Any, *, limit: int = 4000) -> str:
     if not isinstance(value, str):
         return ""
-    return value.strip()[:limit]
+    text=value.strip()
+    if len(text)<=limit:return text
+    if limit<1000:return text[:limit]
+    marker="…[中段已截断]…"
+    keep=limit-len(marker)
+    return text[:keep//2]+marker+text[-(keep-keep//2):]
 
 
 def _unique_strings(values: Any, *, limit: int = 50, item_limit: int = 200) -> list[str]:
@@ -306,9 +311,12 @@ def build_nai_clean_context(
     recipe_selection_source: Any = None,
     planning_status: Any = None,
     planning_reason: Any = None,
+    subject: Any = None,
 ) -> dict[str, Any]:
     """Normalize optional cleaner fields; omit missing/empty/unsupported data."""
     context: dict[str, Any] = {}
+    if subject in ("self","other","none"):
+        context["subject"] = subject
     if planning_status in ("planned", "fallback"):
         context["planning_status"] = planning_status
         if planning_status == "fallback" and planning_reason in ("unknown", "disabled", "unconfigured", "http_error", "invalid_plan", "request_error"):
@@ -411,6 +419,7 @@ def add_reference_metadata(
         recipe_selection_source=updated.get("recipe_selection_source"),
         planning_status=updated.get("planning_status"),
         planning_reason=updated.get("planning_reason"),
+        subject=updated.get("subject"),
     )
 
 

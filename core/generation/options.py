@@ -122,8 +122,8 @@ def split_trailing_count_token(prompt: str) -> tuple[str, str | None]:
     last = tokens[-1]
     if not last.isdecimal():
         return raw_prompt, None
-    # A spaced ratio ("16 : 9") ends in a number, but is not a count.
-    if len(tokens) > 1 and tokens[-2].endswith((":", "：")):
+    # A complete pixel size or ratio at the end is one option, not a count.
+    if _SUFFIX.search(raw_prompt):
         return raw_prompt, None
     prefix = " ".join(tokens[:-1])
     # Keep an invalid numeric option ("分辨率 2") for option validation.

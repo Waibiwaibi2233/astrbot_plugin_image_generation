@@ -100,3 +100,6 @@ class GenerationResult:
     images: list[bytes] | None = None
     error: str | None = None
     auxiliary_images: list[bytes] = field(default_factory=list)
+    # False means the provider may have accepted/completed this paid request.
+    # Neither adapter retries nor outer failover may submit it again.
+    retry_allowed: bool = True

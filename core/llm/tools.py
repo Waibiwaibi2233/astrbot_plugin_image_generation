@@ -232,6 +232,9 @@ async def _start_generation_task(
             template_images or [], personas=personas, generator=generator,
             **({"gpt_operation": gpt_operation} if gpt_image else {}),
         )
+        explicit_nai_edit = adapter_type == AdapterType.NOVELAI and str(reference_mode or "auto").strip().lower() == "img2img"
+        if explicit_nai_edit:
+            template_images = []
         gpt_reference_map: list[dict[str, Any]] = []
         try:
             images_data = await collect_tool_reference_images(
@@ -264,6 +267,8 @@ async def _start_generation_task(
                 f"{safe_log_error_body(exc, 160)}"
             )
 
+        if explicit_nai_edit and len(images_data) != 1:
+            return "❌ NAI 图生图需要且仅允许一张明确底图，请重新指定用户图片。已停止生图。"
         outfit_reference_count = 0
         outfit_requested = bool(outfit_reference_images or outfit_reference_from_context)
         if outfit_requested and (
@@ -918,6 +923,8 @@ class ImageGenerationTool(FunctionTool[AstrAgentContext]):
             _, canvas_error = detect_explicit_canvas_request(raw_user_message)
             if canvas_error:
                 return f"❌ {canvas_error}"
+        if kwargs.get("avatar_references"):
+            return "❌ 当前工具不支持头像参考参数，请明确发送或引用图片。未发起生图。"
         # Stage planning before templates and canvas; no model override or image API call.
         _is_gpt_image = is_gpt_image_adapter(_resolved_cfg, _model_setting)
         gpt_operation = None
@@ -942,6 +949,14 @@ class ImageGenerationTool(FunctionTool[AstrAgentContext]):
             kwargs.pop("recipe_selection_source", None)
             kwargs["_recent_recipe_ids"] = recent_recipe_ids(getattr(plugin,"task_manager",None), str(getattr(probe_event,"unified_msg_origin","") or ""), str(getattr(probe_event,"get_sender_id",lambda:"")() or ""))
         if _is_novelai or _is_gpt_image:
+            if probe_event is not None and all(callable(f) for f in (getattr(plugin,"normalize_image_count",None),getattr(plugin,"is_usage_limit_admin",None),getattr(getattr(plugin,"usage_manager",None),"check_rate_limit",None),getattr(getattr(plugin,"task_manager",None),"get_generation_queue_rejection",None))):
+                preview_count = plugin.normalize_image_count(kwargs.get("image_count") or plugin.config_manager.default_image_count)
+                limit_result = plugin.usage_manager.check_rate_limit(probe_event.unified_msg_origin, is_admin=plugin.is_usage_limit_admin(probe_event), requested_count=preview_count, sender_id=probe_event.get_sender_id(), message_type=probe_event.get_message_type(), group_id=probe_event.get_group_id())
+                if isinstance(limit_result, str):
+                    return limit_result
+                if rejection := plugin.task_manager.get_generation_queue_rejection():
+                    code, message = rejection
+                    return f"❌ 生图任务提交失败: {message} ({code})"
             planner = ImagePlanner(plugin.config_manager)
             plan = await planner.plan(
                 nai=_is_novelai, prompt=prompt, user_message=raw_user_message, arguments=kwargs
@@ -1026,8 +1041,6 @@ class ImageGenerationTool(FunctionTool[AstrAgentContext]):
             # its default pose/style/identity descriptions or automatic images.
             persona_prompts = []
             template_images = list(preset_images)
-        if kwargs.get("avatar_references"):
-            kwargs["avatar_references"] = []
         if plugin.config_manager.match_templates_in_prompt_body and not (_is_gpt_image and gpt_operation == "edit"):
             # subject=other/none 时绝不能扫正文人设：prompt_body_personas() 返回
             # 全部人设，只要正文里出现「机器人」二字就会把机器人的身份描述和参考图
@@ -1167,7 +1180,9 @@ class ImageGenerationTool(FunctionTool[AstrAgentContext]):
                 and getattr(history_messages[-1], "role", None) == "user"
             ):
                 history_messages = history_messages[:-1]
-            context_references = extract_latest_user_context_images(history_messages)
+            group_id = str(event.get_group_id() or "").strip() if hasattr(event, "get_group_id") else ""
+            sender_id = str(event.get_sender_id() or "").strip() if hasattr(event, "get_sender_id") else ""
+            context_references = extract_latest_user_context_images(history_messages, required_sender_id=(sender_id or "__unknown__") if group_id else "")
             if context_references:
                 logger.debug(
                     f"{LOG} 已从聊天上下文选取最近一条用户消息中的 "
@@ -1193,11 +1208,16 @@ class ImageGenerationTool(FunctionTool[AstrAgentContext]):
                 and getattr(history_messages[-1], "role", None) == "user"
             ):
                 history_messages = history_messages[:-1]
-            context_references = extract_latest_user_context_images(history_messages)
+            group_id = str(event.get_group_id() or "").strip() if hasattr(event, "get_group_id") else ""
+            sender_id = str(event.get_sender_id() or "").strip() if hasattr(event, "get_sender_id") else ""
+            context_references = extract_latest_user_context_images(history_messages, required_sender_id=(sender_id or "__unknown__") if group_id else "")
             cache_getter = getattr(plugin, "get_recent_context_images", None)
             if callable(cache_getter):
                 cached_context_images = cache_getter(event) or []
 
+        blocked_cache = getattr(plugin, "is_recent_context_image_blocked", None)
+        if (use_context_images or outfit_reference_from_context) and callable(blocked_cache) and blocked_cache(event):
+            context_references = []
         prompt_sources = build_prompt_sources(
             persona_prompts=persona_prompts,
             persona_names=matched_personas,
@@ -1222,6 +1242,7 @@ class ImageGenerationTool(FunctionTool[AstrAgentContext]):
                 ],
             ),
             sources=prompt_sources,
+            subject=kwargs.get("subject") if _is_novelai else None,
             planning_status=planning_status,
             planning_reason=planning_reason,
             recipe_id=kwargs.get("recipe_id") if _is_novelai else None,

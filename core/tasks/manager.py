@@ -391,9 +391,12 @@ class TaskManager(
                 expired = max_age > 0 and age_minutes > max_age
                 can_resume = (
                     resume_tasks_on_reload
+                    and self._enable_generation_task_history
                     and record.status
                     in {GenerationTaskStatus.QUEUED, GenerationTaskStatus.RUNNING}
                     and not expired
+                    and not record.quota_settled
+                    and not record.quota_released
                     and bool(record.prompt)
                 )
                 if can_resume:
@@ -519,6 +522,13 @@ class TaskManager(
                     self._generation_tasks.items(), key=lambda item: item[1].created_at
                 )
             )
+        if self._enable_generation_task_history and not enable_generation_task_history:
+            frozen = self._generation_store.load()
+            now = datetime.now()
+            for old in frozen:
+                if old.is_active:
+                    self._cancel_interrupted_record(old, now, reason="关闭历史后不恢复旧快照")
+            self._generation_store.save(frozen)
         self._enable_generation_task_history = bool(enable_generation_task_history)
         self._trim_generation_history()
         self._save_generation_tasks()
@@ -613,17 +623,10 @@ class TaskManager(
             self._quota_recovery_store.clear()
             return
 
-        # Keep quota recovery separate from the history that was saved before
-        # disabling the setting. Preserve full active metadata only when
-        # reload-resume is enabled; quota-only records stay stripped.
+        # With history disabled, the quota journal never stores prompts or
+        # reference content. Cross-reload continuation requires history.
         recovery_records: list[GenerationTaskRecord] = []
         for record in records:
-            if self._resume_tasks_on_reload and record.status in {
-                GenerationTaskStatus.QUEUED,
-                GenerationTaskStatus.RUNNING,
-            }:
-                recovery_records.append(record)
-                continue
             if self._needs_quota_recovery(record):
                 recovery_records.append(
                     replace(
@@ -631,6 +634,11 @@ class TaskManager(
                         conversation_id="",
                         prompt="",
                         prompt_summary="",
+                        cleaned_prompt="",
+                        cleaned_negative_prompt="",
+                        nai_clean_context={},
+                        nai_cleaner_meta={},
+                        reference_fingerprints=[],
                         message="",
                         error="",
                         result_count=record.result_count or len(record.result_paths),
@@ -859,6 +867,16 @@ class TaskManager(
         record.message = message
         return True
 
+    def record_generation_task_delivery_confirmation(self, task_id: str, paths: list[str]) -> None:
+        """Record acknowledged, audited direct-send paths before completing the task."""
+        record = self._generation_tasks.get(task_id)
+        if not record:
+            return
+        for path in paths:
+            if path in record.result_paths and path not in record.delivered_paths:
+                record.delivered_paths.append(path)
+        self._save_generation_tasks_after_completion()
+
     def mark_generation_task_delivered(
         self,
         task_id: str,
@@ -879,12 +897,17 @@ class TaskManager(
         record = self._generation_tasks.get(task_id)
         if not record:
             return None
-        record.delivered = True
-        record.delivered_at = record.delivered_at or datetime.now()
-        delivered_paths = record.result_paths if paths is None else paths
+        delivered_paths = (record.result_paths if paths is None else paths) if record.status == GenerationTaskStatus.SUCCEEDED else []
         for path in delivered_paths:
-            if path not in record.delivered_paths:
+            if path in record.result_paths and path not in record.delivered_paths:
                 record.delivered_paths.append(path)
+        if record.status == GenerationTaskStatus.SUCCEEDED and record.result_paths:
+            record.delivered = all(path in record.delivered_paths for path in record.result_paths)
+        else:
+            # A terminal text-only notification may be acknowledged independently.
+            record.delivered = True
+        if record.delivered:
+            record.delivered_at = record.delivered_at or datetime.now()
         self._save_generation_tasks()
         return record
 

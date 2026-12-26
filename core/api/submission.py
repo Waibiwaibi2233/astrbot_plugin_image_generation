@@ -258,6 +258,9 @@ async def submit_image_generation(
         )
 
     try:
+        explicit_nai_edit = adapter_type == AdapterType.NOVELAI and str(reference_mode or "auto").strip().lower() == "img2img"
+        if explicit_nai_edit:
+            template_images = []
         gpt_reference_map: list[dict[str, Any]] = []
         references = await _collect_reference_images(
             plugin,
@@ -270,6 +273,8 @@ async def submit_image_generation(
             generator=generator,
             **({"reference_map_out": gpt_reference_map} if gpt_image else {}),
         )
+        if explicit_nai_edit and len(references) != 1:
+            return _submit_error(PublicAPIResultCode.REJECTED, "NAI 图生图需要且仅允许一张明确底图", error="invalid_img2img_base")
         outfit_references: list[ImageData] = []
         if outfit_reference_sources:
             outfit_references = await download_reference_images(

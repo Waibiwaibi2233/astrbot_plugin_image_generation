@@ -25,7 +25,7 @@ from ..shared.nai_artist_pool import (
     validate_output_artists, validate_prompt_emphasis, visual_prompt,
 )
 from ..shared.nai_clean_context import build_nai_clean_context
-from ..shared.nai_recipe_catalog import assemble_recipe, validate_recipe_emphasis, recipe_visual_profile
+from ..shared.nai_recipe_catalog import assemble_recipe, validate_recipe_emphasis, recipe_visual_profile, stabilize_numeric_suffix_weights
 from ..shared.nai_v5_tokenizer import (
     NAI_V5_FULL_TOKEN_LIMIT,
     NAIV5TokenizerUnavailable,
@@ -490,8 +490,7 @@ class NAIPromptCleaner:
                     if response.status != 200:
                         return (
                             None,
-                            f"清洗器 HTTP {response.status}: "
-                            + safe_log_text(text.replace(api_key, "<REDACTED>"), 300),
+                            f"清洗器 HTTP {response.status}，请检查服务状态及配置",
                             elapsed,
                         )
                     return text, None, elapsed
@@ -504,10 +503,9 @@ class NAIPromptCleaner:
             )
         except Exception as exc:  # noqa: BLE001
             elapsed = time.monotonic() - started
-            detail = safe_log_text(str(exc).replace(api_key, "<REDACTED>"), 200)
             return (
                 None,
-                f"清洗器请求失败: {type(exc).__name__}: {detail}",
+                f"清洗器请求失败: {type(exc).__name__}",
                 elapsed,
             )
 
@@ -780,8 +778,8 @@ class NAIPromptCleaner:
             result.attempts = attempt
 
             try:
-                positive_tokens = token_counter.count(result.positive)
-                negative_tokens = token_counter.count(result.negative)
+                positive_tokens = token_counter.count(stabilize_numeric_suffix_weights(result.positive) if recipe is not None else result.positive)
+                negative_tokens = token_counter.count(stabilize_numeric_suffix_weights(result.negative) if recipe is not None else result.negative)
             except NAIV5TokenizerUnavailable as exc:
                 logger.warning(f"[ImageGen] {exc}")
                 return self._failure(

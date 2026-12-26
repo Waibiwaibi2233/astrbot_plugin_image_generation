@@ -278,7 +278,7 @@ class PlanningRuntime(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(planner.failure_reason,"invalid_plan")
         self.assertEqual(post.call_count,2)
         lines=" ".join(str(x.args) for x in log.call_args_list)
-        self.assertIn("empty_content",lines)
+        self.assertIn("incomplete_finish",lines)
         self.assertIn("missing_required_keys",lines)
         self.assertNotIn("PRIVATE_TEST_MARKER",lines)
         self.assertNotIn("ordinary fixture",lines)

@@ -50,7 +50,7 @@ class RecipeTests(unittest.TestCase):
     def test_numeric_suffix_and_text_are_preserved(self):
         src="1.6::year 2026::, 1.15::fine lines::, Text: 2026::"
         fixed=catalog.stabilize_numeric_suffix_weights(src)
-        self.assertIn("1.6::year 2026,::",fixed)
+        self.assertIn("1.6::year 2026 ::",fixed)
         self.assertTrue(fixed.endswith("Text: 2026::"))
         self.assertEqual(catalog._parts(src.split("Text:")[0]),catalog._parts(fixed.split("Text:")[0]))
 

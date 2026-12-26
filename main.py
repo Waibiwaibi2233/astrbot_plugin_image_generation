@@ -244,18 +244,22 @@ class ImageGenerationPlugin(CommandHandlerMixin, Star):
 
     # Internal helpers.
 
-    def context_image_cache_key(self, event: AstrMessageEvent) -> str:
-        """Return a sender-scoped cache key for one conversation."""
-        sender_id = ""
-        if hasattr(event, "get_sender_id"):
-            sender_id = str(event.get_sender_id() or "").strip()
-        if sender_id:
-            return f"{event.unified_msg_origin}\n{sender_id}"
-        return event.unified_msg_origin
+    def context_image_cache_key(self, event: AstrMessageEvent, req: ProviderRequest | None = None) -> str:
+        """Cache only a known sender within a verified conversation."""
+        sender_id = str(event.get_sender_id() or "").strip() if hasattr(event, "get_sender_id") else ""
+        source_request = req or (event.get_extra("provider_request") if hasattr(event, "get_extra") else None)
+        conversation_id = str(getattr(getattr(event, "agent_session", None), "session_id", None) or getattr(getattr(source_request, "conversation", None), "cid", None) or "").strip()
+        if not sender_id or not conversation_id:
+            return ""
+        return f"{event.unified_msg_origin}\n{conversation_id}\n{sender_id}"
 
     def get_recent_context_images(self, event: AstrMessageEvent) -> list[ImageData]:
         """Return recent validated images cached for one sender."""
         return self.recent_context_image_cache.get(self.context_image_cache_key(event))
+
+    def is_recent_context_image_blocked(self, event: AstrMessageEvent) -> bool:
+        cache = getattr(self, "recent_context_image_cache", None)
+        return bool(cache and cache.is_blocked(self.context_image_cache_key(event)))
 
     @filter.on_llm_request(priority=230000)
     async def cache_current_request_images(
@@ -280,6 +284,13 @@ class ImageGenerationPlugin(CommandHandlerMixin, Star):
         if not references:
             return
 
+        cache_key = self.context_image_cache_key(event, req)
+        if not cache_key:
+            return
+        # Invalidate the old image before downloading a newer one. A partial
+        # fetch must not resurrect some stale picture as its replacement.
+        self.recent_context_image_cache.put(cache_key, [], block_empty=True)
+        references = list(dict.fromkeys(references))
         workspace_dir = self.image_processor.workspace_dir_for_origin(
             event.unified_msg_origin
         )
@@ -291,13 +302,10 @@ class ImageGenerationPlugin(CommandHandlerMixin, Star):
                 trusted_source=True,
             ):
                 images.append(image)
-        if not images:
+        if len(images) != len(references):
             return
 
-        self.recent_context_image_cache.put(
-            self.context_image_cache_key(event),
-            images,
-        )
+        self.recent_context_image_cache.put(cache_key, images)
         logger.debug(
             f"{LOG} 已缓存当前发送者最近一条图片消息: "
             f"用户={mask_sensitive(self.context_image_cache_key(event))}，"
@@ -783,6 +791,14 @@ class ImageGenerationPlugin(CommandHandlerMixin, Star):
             return
         global_model, _ = self.resolve_session_model()
         resumed_count = 0
+        def reject_resume(record, message):
+            if record.source == "LLM工具" and record.auto_send and getattr(self, "llm_result_handler", None):
+                try:
+                    self.llm_result_handler.attach_task_wakeup(record, source_event=None)
+                except Exception:
+                    logger.warning(f"{LOG} 恢复失败通知注册失败")
+            self.task_manager.mark_generation_task_failed(record.task_id, message)
+            self._handle_generation_task_terminal(record)
         for record in resumable_records:
             model = record.model.strip()
             try:
@@ -797,11 +813,7 @@ class ImageGenerationPlugin(CommandHandlerMixin, Star):
                         "model_not_found", f"原生图模型不可用: {model}"
                     )
             except GenerationTaskCreationError as exc:
-                self.task_manager.mark_generation_task_failed(
-                    record.task_id,
-                    f"插件重载后无法恢复任务: {exc.message}",
-                )
-                self._handle_generation_task_terminal(record)
+                reject_resume(record, f"插件重载后无法恢复任务: {exc.message}")
                 continue
             record.model = resolved_model
             staged_images = self._load_staged_reference_images(
@@ -813,6 +825,11 @@ class ImageGenerationPlugin(CommandHandlerMixin, Star):
             adapter_type = getattr(
                 getattr(generator, "adapter_config", None), "type", None
             )
+            if adapter_type != AdapterType.NOVELAI:
+                expected = int(record.reference_image_count or 0)
+                if len(staged_images) != expected or (expected and build_reference_fingerprints(staged_images) != list(record.reference_fingerprints or [])) or ((record.started_at is not None or record.current_index > 0) and existing_count < record.requested_count):
+                    reject_resume(record, "原任务参考图或请求状态无法安全确认，插件重载后已停止；请检查结果后重新提交")
+                    continue
             if adapter_type == AdapterType.NOVELAI:
                 try:
                     rebuilt_context, resume_error = (
@@ -830,10 +847,7 @@ class ImageGenerationPlugin(CommandHandlerMixin, Star):
                     )
                 if resume_error:
                     failure_message = f"无法安全恢复 NAI 任务: {resume_error}"
-                    self.task_manager.mark_generation_task_failed(
-                        record.task_id, failure_message
-                    )
-                    self._handle_generation_task_terminal(record)
+                    reject_resume(record, failure_message)
                     continue
                 resume_context = rebuilt_context or {}
                 self.task_manager.update_generation_task_nai_state(
@@ -859,7 +873,7 @@ class ImageGenerationPlugin(CommandHandlerMixin, Star):
                     image_count=rec.requested_count,
                     task_id=rec.task_id,
                     is_usage_limit_admin=rec.is_usage_limit_admin,
-                    deliver_via_ai=rec.source == "LLM工具",
+                    deliver_via_ai=rec.source == "LLM工具" and rec.auto_send,
                     auto_send=rec.auto_send,
                     gif_requested=rec.gif_requested,
                     generator=gen,
@@ -879,7 +893,7 @@ class ImageGenerationPlugin(CommandHandlerMixin, Star):
                 terminal_callback=self._handle_generation_task_terminal,
             ):
                 resumed_count += 1
-                if record.source == "LLM工具":
+                if record.source == "LLM工具" and record.auto_send:
                     try:
                         self.llm_result_handler.attach_task_wakeup(
                             record,
@@ -1044,9 +1058,16 @@ class ImageGenerationPlugin(CommandHandlerMixin, Star):
             group_id=str(group_id or "").strip(),
             is_admin=is_usage_limit_admin,
         )
-        staged_ref_paths = self._stage_task_reference_images(task_id, images_data)
-        requested_reference_mode = normalize_requested_reference_mode(reference_mode)
-        reference_fingerprints = build_reference_fingerprints(images_data)
+        try:
+            staged_ref_paths = self._stage_task_reference_images(task_id, images_data)
+            requested_reference_mode = normalize_requested_reference_mode(reference_mode)
+            reference_fingerprints = build_reference_fingerprints(images_data)
+        except BaseException:
+            try:
+                self._cleanup_task_reference_files(task_id)
+            finally:
+                self.usage_manager.rollback_task(task_id)
+            raise
 
         def _generation_coro_factory():
             return self.generation_executor.generate_and_send_image_async(
@@ -1060,7 +1081,7 @@ class ImageGenerationPlugin(CommandHandlerMixin, Star):
                 image_count=image_count,
                 task_id=task_id,
                 is_usage_limit_admin=is_usage_limit_admin,
-                deliver_via_ai=source == "LLM工具",
+                deliver_via_ai=source == "LLM工具" and auto_send,
                 auto_send=auto_send,
                 gif_requested=gif_requested,
                 generator=resolved_generator,
@@ -1109,15 +1130,17 @@ class ImageGenerationPlugin(CommandHandlerMixin, Star):
                 terminal_callback=self._handle_generation_task_terminal,
             )
         except BaseException:
-            self._cleanup_task_reference_files(task_id)
-            self.usage_manager.rollback_task(task_id)
+            try:
+                self._cleanup_task_reference_files(task_id)
+            finally:
+                self.usage_manager.rollback_task(task_id)
             raise
         # Start the cooldown window only after the task is actually accepted.
         self.usage_manager.record_request_timestamp(
             unified_msg_origin,
             is_admin=is_usage_limit_admin,
         )
-        if source == "LLM工具":
+        if source == "LLM工具" and auto_send:
             try:
                 self.llm_result_handler.attach_task_wakeup(
                     record, source_event=source_event
@@ -1442,6 +1465,9 @@ class ImageGenerationPlugin(CommandHandlerMixin, Star):
                 source_event=event,
                 gif_requested=gif_requested or options.gif_requested,
                 model=session_model_key,
+                requested_model=session_model_key,
+                server_bound_model=True,
+                server_bound_adapter_type=getattr(getattr(session_generator,"adapter_config",None),"type",None),
                 nai_clean_context=prompt_clean_context or None,
             )
         except GenerationTaskCreationError as exc:

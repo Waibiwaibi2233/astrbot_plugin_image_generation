@@ -185,6 +185,9 @@ class LLMResultHandler:
     ) -> dict[str, Any]:
         """Build structured task result context for the awakened AI."""
         request_stats = record.request_stats
+        if record.status != GenerationTaskStatus.SUCCEEDED:
+            delivery_paths = []
+            supports_image_input = False
         payload: dict[str, Any] = {
             "task_id": record.task_id,
             "source": record.source,
@@ -217,7 +220,7 @@ class LLMResultHandler:
             "error": record.error,
             "message": record.message,
             "images_attached_to_model": supports_image_input
-            and bool(record.result_paths),
+            and bool(delivery_paths) and record.status == GenerationTaskStatus.SUCCEEDED,
         }
         if (
             self.config_manager.should_show_result_info(RESULT_INFO_USAGE)
@@ -270,7 +273,7 @@ class LLMResultHandler:
             path
             for path in record.result_paths
             if delivery_reference_key(path) not in sent_keys
-        ]
+        ] if record.status == GenerationTaskStatus.SUCCEEDED else []
         if not pending_paths and not record.error:
             return ""
 
@@ -359,6 +362,8 @@ class LLMResultHandler:
         Returns:
             Deliverable paths for images that have not been sent and still exist.
         """
+        if record.status != GenerationTaskStatus.SUCCEEDED:
+            return []
         sent_keys = {delivery_reference_key(path) for path in record.delivered_paths}
         unsent_originals = [
             path
@@ -531,7 +536,7 @@ class LLMResultHandler:
             include_finished=True,
             limit=20,
         ):
-            if record.is_active or not record.result_paths:
+            if record.status != GenerationTaskStatus.SUCCEEDED or not record.result_paths:
                 continue
             already_delivered = {
                 delivery_reference_key(path) for path in record.delivered_paths
@@ -864,7 +869,7 @@ class LLMResultHandler:
         conversation: Conversation | None,
     ) -> tuple[ProviderRequest, DeliverySendMessageToUserTool]:
         """Build the same result prompt and tracking tool for both agent versions."""
-        result_paths = [path for path in record.result_paths if path.strip()]
+        result_paths = [path for path in record.result_paths if path.strip()] if record.status == GenerationTaskStatus.SUCCEEDED else []
         delivery_paths = self.image_processor.ensure_delivery_paths(result_paths)
         references = {
             delivery_reference_key(reference): original

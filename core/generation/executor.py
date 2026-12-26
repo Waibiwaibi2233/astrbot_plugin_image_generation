@@ -97,9 +97,14 @@ class GenerationExecutor:
 
     def refresh_request_semaphore(self) -> None:
         """Refresh request-level concurrency limit from current configuration."""
-        self.request_semaphore = asyncio.Semaphore(
-            self.config_manager.max_concurrent_tasks
-        )
+        target = max(1, int(self.config_manager.max_concurrent_tasks))
+        if not hasattr(self, "_request_capacity_event"):
+            self._request_capacity_event = asyncio.Event()
+            self._request_in_flight = 0
+        self._request_limit = target
+        if getattr(self, "request_semaphore", None) is None:
+            self.request_semaphore = asyncio.Semaphore(target)
+        self._request_capacity_event.set()
 
     def _get_task_record(self, task_id: str) -> Any:
         getter = getattr(self.task_manager, "get_generation_task", None)
@@ -377,6 +382,9 @@ class GenerationExecutor:
             requested_reference_mode
         )
         reference_mode = ""
+        if adapter_type == AdapterType.NOVELAI and normalized_requested_mode == "img2img" and len(images) != 1:
+            await self._fail_before_generation(task_id, "NAI 图生图需要且仅允许一张明确底图", unified_msg_origin=unified_msg_origin, deliver_via_ai=deliver_via_ai, auto_send=auto_send, task_log=task_log)
+            return
         if adapter_type == AdapterType.NOVELAI and images:
             reference_mode = (
                 "nai_img2img"
@@ -524,7 +532,7 @@ class GenerationExecutor:
                 selection_source = (persisted_context.get("recipe_selection_source")
                                     or clean_context.get("recipe_selection_source") or "planned") if rid else "fallback"
                 if not rid:
-                    rid = fallback_recipe(raw_intent, nonce=task_id)
+                    rid = fallback_recipe(raw_intent, subject=str(clean_context.get("subject") or ""), nonce=task_id)
                 recipe = recipe_for(rid)
                 clean_context["recipe_id"] = rid
                 clean_context["recipe_selection_source"] = selection_source
@@ -682,7 +690,7 @@ class GenerationExecutor:
                         prompt, negative_prompt = assemble_recipe(prompt, original_negative, recipe, quality_preset=quality_preset)
                         from ..shared.nai_v5_tokenizer import get_nai_v5_token_counter, NAI_V5_FULL_TOKEN_LIMIT
                         counter = get_nai_v5_token_counter()
-                        if max(counter.count(prompt), counter.count(negative_prompt)) > NAI_V5_FULL_TOKEN_LIMIT:
+                        if max(counter.count(stabilize_numeric_suffix_weights(prompt)), counter.count(stabilize_numeric_suffix_weights(negative_prompt))) > NAI_V5_FULL_TOKEN_LIMIT:
                             raise ValueError("over token budget")
                     except Exception:
                         await self._fail_before_generation(task_id, "NAI 配方拼装或长度校验失败",
@@ -977,10 +985,10 @@ class GenerationExecutor:
             model=model_label,
         )
 
-        sent_batches, send_errors = await self._send_generated_images(
+        sent_batches, send_errors, acknowledged_paths = await self._send_generated_images(
             unified_msg_origin,
             generated_file_paths,
-            info_message=info_message,
+            info_message=info_message, task_id=task_id,
         )
         if send_errors:
             delivery_message = (
@@ -998,10 +1006,9 @@ class GenerationExecutor:
             result_paths=generated_file_paths,
             message=delivery_message,
         )
-        if sent_batches:
+        if acknowledged_paths:
             self.task_manager.mark_generation_task_delivered(
-                task_id,
-                paths=[] if send_errors else generated_file_paths,
+                task_id, paths=acknowledged_paths,
             )
 
     async def _send_generated_images(
@@ -1010,12 +1017,14 @@ class GenerationExecutor:
         image_paths: list[str],
         *,
         info_message: str = "",
-    ) -> tuple[int, list[str]]:
-        """Send generated images in configured batches."""
+        task_id: str | None = None,
+    ) -> tuple[int, list[str], list[str]]:
+        """Send generated images in configured batches; retain actual confirmations."""
         max_per_message = max(1, self.config_manager.max_images_per_message)
         total = len(image_paths)
         sent_batches = 0
         errors: list[str] = []
+        acknowledged_paths: list[str] = []
         for start in range(0, total, max_per_message):
             batch_paths = image_paths[start : start + max_per_message]
             chain = MessageChain()
@@ -1028,15 +1037,20 @@ class GenerationExecutor:
 
             batch_index = start // max_per_message + 1
             try:
-                await self.context.send_message(unified_msg_origin, chain)
+                result = await self.context.send_message(unified_msg_origin, chain)
+                if result is False:
+                    raise RuntimeError("消息平台明确返回发送失败")
                 sent_batches += 1
+                acknowledged_paths.extend(batch_paths)
+                if task_id:
+                    self.task_manager.record_generation_task_delivery_confirmation(task_id, batch_paths)
             except Exception as exc:
                 error_message = (
                     f"第 {batch_index} 批发送失败: {safe_log_error_body(exc, 160)}"
                 )
                 errors.append(error_message)
                 logger.error(f"{LOG} {error_message}", exc_info=True)
-        return sent_batches, errors
+        return sent_batches, errors, acknowledged_paths
 
     async def _generate_image_requests_concurrently(
         self,
@@ -1125,10 +1139,9 @@ class GenerationExecutor:
             )
             pending_tasks[task] = current_index
 
-        while len(pending_tasks) < max_pending_requests:
-            await schedule_next_request()
-
         try:
+            while len(pending_tasks) < max_pending_requests:
+                await schedule_next_request()
             while pending_tasks:
                 done_tasks, _ = await asyncio.wait(
                     pending_tasks,
@@ -1138,6 +1151,7 @@ class GenerationExecutor:
                 for done_task in done_tasks:
                     current_index = pending_tasks.pop(done_task)
                     used_model = ""
+                    request_failed = False
                     try:
                         outcome = done_task.result()
                         if isinstance(outcome, tuple):
@@ -1146,6 +1160,7 @@ class GenerationExecutor:
                             result = outcome
                     except Exception as exc:
                         result = None
+                        request_failed = True
                         error_message = (
                             f"第 {current_index} 张生成失败: "
                             f"{safe_log_error_body(exc, 200)}"
@@ -1162,6 +1177,11 @@ class GenerationExecutor:
                         )
 
                     if result is None:
+                        if not request_failed:
+                            error_message = f"第 {current_index} 张生成失败: 模型未返回结果"
+                            errors.append(error_message)
+                            self.task_manager.update_generation_task_item_result(task_id,index=current_index,status="failed",error=error_message)
+                        await schedule_next_request()
                         continue
 
                     if result.error:
@@ -1290,11 +1310,18 @@ class GenerationExecutor:
                 request,
                 images=request.images,
             )
-        async with self.request_semaphore:
-            return await active_generator.generate_preconverted(
-                request,
-                images=request.images,
-            )
+        if not hasattr(self, "_request_capacity_event"):
+            async with self.request_semaphore:
+                return await active_generator.generate_preconverted(request, images=request.images)
+        while self._request_in_flight >= self._request_limit:
+            self._request_capacity_event.clear()
+            await self._request_capacity_event.wait()
+        self._request_in_flight += 1
+        try:
+            return await active_generator.generate_preconverted(request, images=request.images)
+        finally:
+            self._request_in_flight -= 1
+            self._request_capacity_event.set()
 
     async def _generate_one_image_request(
         self,
@@ -1316,6 +1343,8 @@ class GenerationExecutor:
         if primary_result and not primary_result.error and primary_result.images:
             return primary_result, primary_key
 
+        if primary_result is not None and not getattr(primary_result, "retry_allowed", True):
+            return primary_result, primary_key
         if not self.generator_pool or not primary_key:
             return primary_result, primary_key
         primary_adapter_type = getattr(
@@ -1417,6 +1446,8 @@ class GenerationExecutor:
                 logger.info(f"{task_log} {reason_label}成功: {safe_log_text(cand_key)}")
                 return cand_result, cand_key
 
+            if cand_result is not None and not getattr(cand_result, "retry_allowed", True):
+                return cand_result, cand_key
             cand_err = (
                 cand_result.error
                 if cand_result and cand_result.error

@@ -157,7 +157,7 @@ class PagePayloadMixin:
             index = int(str(image_index).strip())
         except (TypeError, ValueError):
             return None
-        if index < 1 or index > len(record.result_paths):
+        if record.status.value != "succeeded" or index < 1 or index > len(record.result_paths):
             return None
         path = Path(record.result_paths[index - 1]).resolve()
         allowed_roots = [
@@ -272,7 +272,7 @@ class PagePayloadMixin:
             "progress_percent": max(0, min(progress_percent, 100)),
             "result_images": [
                 self._page_image_payload(record, index, path)
-                for index, path in enumerate(record.result_paths, 1)
+                for index, path in enumerate(record.result_paths if record.status.value == "succeeded" else [], 1)
             ],
         }
         if include_detail:
@@ -366,7 +366,7 @@ class PagePayloadMixin:
             or self._page_datetime(record.created_at)
         )
         items: list[dict[str, Any]] = []
-        for index, path_value in enumerate(record.result_paths, 1):
+        for index, path_value in enumerate(record.result_paths if record.status.value == "succeeded" else [], 1):
             image = self._page_image_payload(record, index, path_value)
             items.append(
                 {

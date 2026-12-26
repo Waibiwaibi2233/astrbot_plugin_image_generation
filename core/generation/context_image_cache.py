@@ -39,7 +39,7 @@ class RecentContextImageCache:
         self._entries: OrderedDict[str, _CacheEntry] = OrderedDict()
         self._size_bytes = 0
 
-    def put(self, session_id: str, images: Iterable[ImageData]) -> None:
+    def put(self, session_id: str, images: Iterable[ImageData], *, block_empty: bool = False) -> None:
         """Replace one session's cached image set and enforce cache bounds."""
         session_id = session_id.strip()
         image_items = tuple(images)
@@ -49,7 +49,7 @@ class RecentContextImageCache:
 
         if (
             not session_id
-            or not image_items
+            or (not image_items and not block_empty)
             or self._ttl_seconds <= 0
             or self._max_sessions <= 0
             or size_bytes > self._max_bytes
@@ -68,6 +68,12 @@ class RecentContextImageCache:
         ):
             oldest_session_id = next(iter(self._entries))
             self._remove(oldest_session_id)
+
+    def is_blocked(self, session_id: str) -> bool:
+        """Recent attachment failed validation; older history is not a substitute."""
+        self._prune_expired()
+        entry = self._entries.get(session_id.strip())
+        return entry is not None and not entry.images
 
     def get(self, session_id: str) -> list[ImageData]:
         """Return one session's cached images and refresh its LRU position."""

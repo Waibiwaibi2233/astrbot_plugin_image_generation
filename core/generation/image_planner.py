@@ -188,22 +188,19 @@ def validate_plan(raw: Any, *, nai: bool, presets: list[str], subject: str,
             # the four optional design axes without changing the tool schema.
             labels = (("design", "造型"), ("gesture", "动作与构图"), ("light_color", "光色"), ("setting", "环境"))
             parts = []
-            valid = True
             for key, label in labels:
                 value = brief.get(key)
                 if value is None or value == "":
                     continue
                 if not isinstance(value, str):
-                    valid = False
-                    break
+                    continue
                 value = value.strip()
                 if len(value) > 120 or "\n" in value or "\r" in value or "```" in value:
-                    valid = False
-                    break
+                    continue
                 if value:
                     parts.append(label + "：" + value)
             combined = "；".join(parts)
-            if valid and 0 < len(combined) <= 300:
+            if 0 < len(combined) <= 300:
                 result["visual_brief"] = combined
         elif isinstance(brief, str):
             # Backward-compatible legacy response.
@@ -271,8 +268,13 @@ class ImagePlanner:
                                or normalize_tool_bool(arguments.get("outfit_reference_from_context"))),
                 style_preset=explicit_style(user_message),
             )
+        def head_tail(text, limit):
+            if len(text)<=limit:return text
+            marker="…[中段已截断]…"
+            keep=limit-len(marker)
+            return text[:keep//2]+marker+text[-(keep-keep//2):]
         data = {
-            "user_message": user_message[:4000], "scene": planning_scene[:8000],
+            "user_message": head_tail(user_message,4000), "scene": head_tail(planning_scene,8000),
             "subject": subject, "available_camera_presets": presets,
             "styles": list(STYLE_INJECTION_KEYS),
             "ratios": [r for r in ASPECT_RATIO_OPTIONS if r != "不指定"],
@@ -332,6 +334,9 @@ class ImagePlanner:
                                 if reported in ("stop", "length", "content_filter", "tool_calls",
                                                 "function_call", "insufficient_system_resource"):
                                     finish = reported
+                            if finish in {"length", "content_filter", "tool_calls"}:
+                                issues.append("incomplete_finish")
+                                raise ValueError("incomplete planning response")
                             message = choice["message"]
                             if isinstance(message, dict):
                                 refusal = bool(message.get("refusal"))
