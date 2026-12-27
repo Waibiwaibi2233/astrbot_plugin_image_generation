@@ -257,6 +257,7 @@ class PagePayloadMixin:
         }
         if include_detail:
             payload["prompt"] = record.prompt or record.prompt_summary or ""
+            payload["cleaned_prompt"] = record.cleaned_prompt or ""
             payload["items"] = [
                 {
                     "index": item.index,

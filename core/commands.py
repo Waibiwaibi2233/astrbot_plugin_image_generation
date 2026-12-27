@@ -23,6 +23,11 @@ from .formatting.result import format_task_detail as render_task_detail
 from .formatting.result import format_task_list as render_task_list
 from .generation.options import split_trailing_count_token
 from .shared.logging import log_prefix
+from .shared.nai_clean_context import (
+    build_nai_clean_context,
+    build_prompt_sources,
+    collect_locked_tags,
+)
 from .tasks.models import GenerationTaskRecord
 
 if TYPE_CHECKING:
@@ -30,6 +35,38 @@ if TYPE_CHECKING:
     from .tasks.manager import TaskManager
 
 LOG = log_prefix("Plugin")
+
+
+def _build_prompt_clean_context(
+    *,
+    preset_prompts: list[str] | None,
+    preset_names: list[str] | None,
+    persona_prompts: list[str] | None,
+    persona_names: list[str] | None,
+    extra_prompt: str | None,
+    personas: Any = None,
+) -> dict[str, Any]:
+    """Collect command prompt sources/locked tags for the NAI cleaner."""
+    sources = build_prompt_sources(
+        persona_prompts=persona_prompts,
+        persona_names=persona_names,
+        preset_prompts=preset_prompts,
+        preset_names=preset_names,
+        extra_prompt=extra_prompt,
+    )
+    fragments = [
+        *(persona_prompts or []),
+        *(preset_prompts or []),
+        extra_prompt or "",
+    ]
+    return build_nai_clean_context(
+        locked_tags=collect_locked_tags(
+            persona_names=persona_names,
+            personas=personas,
+            fragments=fragments,
+        ),
+        sources=sources,
+    )
 
 
 class CommandHandlerMixin:
@@ -72,7 +109,15 @@ class CommandHandlerMixin:
         prompt: str,
         aspect_ratio: str,
         resolution: str,
-    ) -> tuple[str, str, str, list[str], list[str], list[tuple[str, str]]]:
+    ) -> tuple[
+        str,
+        str,
+        str,
+        list[str],
+        list[str],
+        list[tuple[str, str]],
+        dict[str, Any],
+    ]:
         """Apply command prompt templates by leading tokens or optional body match.
 
         Args:
@@ -86,7 +131,7 @@ class CommandHandlerMixin:
         """
         raw_prompt = prompt.strip()
         if not raw_prompt:
-            return "", aspect_ratio, resolution, [], [], []
+            return "", aspect_ratio, resolution, [], [], [], {}
 
         if self.config_manager.match_templates_in_prompt_body:
             (
@@ -106,7 +151,22 @@ class CommandHandlerMixin:
                 resolution=resolution,
             )
             if not matched_presets and not matched_personas:
-                return raw_prompt, aspect_ratio, resolution, [], [], []
+                return (
+                    raw_prompt,
+                    aspect_ratio,
+                    resolution,
+                    [],
+                    [],
+                    [],
+                    _build_prompt_clean_context(
+                        preset_prompts=None,
+                        preset_names=None,
+                        persona_prompts=None,
+                        persona_names=None,
+                        extra_prompt=raw_prompt,
+                        personas=self.config_manager.personas,
+                    ),
+                )
             return (
                 build_generation_prompt(
                     preset_prompts=preset_prompts,
@@ -118,6 +178,14 @@ class CommandHandlerMixin:
                 matched_presets,
                 matched_personas,
                 template_images,
+                _build_prompt_clean_context(
+                    preset_prompts=preset_prompts,
+                    preset_names=matched_presets,
+                    persona_prompts=persona_prompts,
+                    persona_names=matched_personas,
+                    extra_prompt=extra_content,
+                    personas=self.config_manager.personas,
+                ),
             )
 
         tokens = raw_prompt.split()
@@ -160,7 +228,22 @@ class CommandHandlerMixin:
         )
 
         if not matched_presets and not matched_personas:
-            return raw_prompt, aspect_ratio, resolution, [], [], []
+            return (
+                raw_prompt,
+                aspect_ratio,
+                resolution,
+                [],
+                [],
+                [],
+                _build_prompt_clean_context(
+                    preset_prompts=None,
+                    preset_names=None,
+                    persona_prompts=None,
+                    persona_names=None,
+                    extra_prompt=raw_prompt,
+                    personas=self.config_manager.personas,
+                ),
+            )
 
         return (
             build_generation_prompt(
@@ -173,6 +256,14 @@ class CommandHandlerMixin:
             matched_presets,
             matched_personas,
             [*preset_images, *persona_images],
+            _build_prompt_clean_context(
+                preset_prompts=preset_prompts,
+                preset_names=matched_presets,
+                persona_prompts=persona_prompts,
+                persona_names=matched_personas,
+                extra_prompt=extra_content,
+                personas=self.config_manager.personas,
+            ),
         )
 
     def format_start_task_message(

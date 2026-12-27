@@ -43,8 +43,10 @@ from .core.generation.options import (
 )
 from .core.generation.quoted_text import collect_quoted_text, has_quoted_text_source
 from .core.generation.reference_collector import (
+    ReferenceImageFetchError,
     collect_command_reference_images,
     ensure_image_data,
+    filter_template_images_for_adapter,
 )
 from .core.llm.result_handler import LLMResultHandler
 from .core.llm.tools import (
@@ -57,13 +59,24 @@ from .core.llm.tools import (
 )
 from .core.oauth import CodexOAuthStore
 from .core.page import ImageGenerationPageAPI
+from .core.generation.nai_task_state import (
+    build_reference_fingerprints,
+    normalize_requested_reference_mode,
+    validate_and_rebuild_resume_context,
+)
 from .core.shared.logging import (
     log_prefix,
     mask_sensitive,
     safe_log_error_body,
     safe_log_text,
 )
-from .core.shared.types import AdapterConfig, ImageCapability, ImageData
+from .core.shared.resolution import (
+    infer_size_sources,
+    normalize_requested_resolution,
+    resolve_novelai_canvas,
+)
+from .core.shared.nai_clean_context import add_reference_metadata
+from .core.shared.types import AdapterConfig, AdapterType, ImageCapability, ImageData
 from .core.tasks.ids import new_task_id
 from .core.tasks.manager import TaskManager
 from .core.tasks.models import (
@@ -682,6 +695,36 @@ class ImageGenerationPlugin(CommandHandlerMixin, Star):
             )
             existing_paths = list(record.result_paths)
             existing_count = record.result_count or len(existing_paths)
+            resume_context = dict(record.nai_clean_context or {})
+            adapter_type = getattr(
+                getattr(generator, "adapter_config", None), "type", None
+            )
+            if adapter_type == AdapterType.NOVELAI:
+                try:
+                    rebuilt_context, resume_error = (
+                        validate_and_rebuild_resume_context(
+                            record=record,
+                            images=staged_images,
+                            generator=generator,
+                        )
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    rebuilt_context = None
+                    resume_error = (
+                        "恢复校验异常，旧任务记录无法确认参考图/清洗状态，"
+                        f"请重新提交任务（{type(exc).__name__}）"
+                    )
+                if resume_error:
+                    failure_message = f"无法安全恢复 NAI 任务: {resume_error}"
+                    self.task_manager.mark_generation_task_failed(
+                        record.task_id, failure_message
+                    )
+                    self._handle_generation_task_terminal(record)
+                    continue
+                resume_context = rebuilt_context or {}
+                self.task_manager.update_generation_task_nai_state(
+                    record.task_id, nai_clean_context=resume_context
+                )
 
             def _make_resume_coro(
                 rec: GenerationTaskRecord = record,
@@ -689,6 +732,7 @@ class ImageGenerationPlugin(CommandHandlerMixin, Star):
                 refs: list[ImageData] = staged_images,
                 prev_paths: list[str] = existing_paths,
                 prev_count: int = existing_count,
+                ctx: dict[str, Any] = resume_context,
             ):
                 return self.generation_executor.generate_and_send_image_async(
                     prompt=rec.prompt,
@@ -696,6 +740,8 @@ class ImageGenerationPlugin(CommandHandlerMixin, Star):
                     unified_msg_origin=rec.unified_msg_origin,
                     aspect_ratio=rec.aspect_ratio,
                     resolution=rec.resolution,
+                    target_canvas=dict(rec.target_canvas or {}) or None,
+                    size_sources=dict(rec.size_sources or {}) or None,
                     image_count=rec.requested_count,
                     task_id=rec.task_id,
                     is_usage_limit_admin=rec.is_usage_limit_admin,
@@ -705,6 +751,13 @@ class ImageGenerationPlugin(CommandHandlerMixin, Star):
                     generator=gen,
                     existing_result_paths=prev_paths,
                     existing_result_count=prev_count,
+                    # The assembled prompt and reference images are persisted.
+                    # Do not guess persona identity from a display summary.
+                    personas=[],
+                    requested_reference_mode=rec.requested_reference_mode,
+                    outfit_reference_count=rec.outfit_reference_count,
+                    outfit_reference_strength=rec.outfit_reference_strength,
+                    nai_clean_context=ctx,
                 )
 
             if self.task_manager.enqueue_resumed_generation_task(
@@ -751,6 +804,11 @@ class ImageGenerationPlugin(CommandHandlerMixin, Star):
         gif_requested: bool = False,
         model: str | None = None,
         requested_model: str | None = None,
+        reference_mode: str = "auto",
+        outfit_reference_count: int = 0,
+        outfit_reference_strength: float = 1.0,
+        nai_clean_context: dict[str, Any] | None = None,
+        size_sources: dict[str, str] | None = None,
     ) -> GenerationTaskRecord:
         """Create and track an image generation task in the unified task manager.
 
@@ -836,6 +894,24 @@ class ImageGenerationPlugin(CommandHandlerMixin, Star):
             resolved_generator, current_model = self.get_generator_for_session(
                 unified_msg_origin or None, explicit_model=model
             )
+        resolved_size_sources = dict(size_sources or {})
+        target_canvas: dict[str, Any] | None = None
+        resolved_adapter_type = getattr(
+            getattr(resolved_generator, "adapter_config", None), "type", None
+        )
+        if resolved_adapter_type == AdapterType.NOVELAI:
+            canvas, canvas_error = resolve_novelai_canvas(
+                aspect_ratio=aspect_ratio,
+                resolution=resolution,
+                size_sources=resolved_size_sources,
+            )
+            if canvas_error or canvas is None:
+                raise GenerationTaskCreationError(
+                    "invalid_canvas",
+                    canvas_error or "NovelAI 画幅解析失败",
+                )
+            target_canvas = canvas.to_target_dict()
+            resolved_size_sources["effective"] = canvas.source
         quota_date, quota_scopes, quota_exempt = self.usage_manager.reserve_task(
             task_id,
             unified_msg_origin,
@@ -846,6 +922,8 @@ class ImageGenerationPlugin(CommandHandlerMixin, Star):
             is_admin=is_usage_limit_admin,
         )
         staged_ref_paths = self._stage_task_reference_images(task_id, images_data)
+        requested_reference_mode = normalize_requested_reference_mode(reference_mode)
+        reference_fingerprints = build_reference_fingerprints(images_data)
 
         def _generation_coro_factory():
             return self.generation_executor.generate_and_send_image_async(
@@ -854,6 +932,8 @@ class ImageGenerationPlugin(CommandHandlerMixin, Star):
                 unified_msg_origin=unified_msg_origin,
                 aspect_ratio=aspect_ratio,
                 resolution=resolution,
+                target_canvas=target_canvas,
+                size_sources=resolved_size_sources,
                 image_count=image_count,
                 task_id=task_id,
                 is_usage_limit_admin=is_usage_limit_admin,
@@ -861,6 +941,11 @@ class ImageGenerationPlugin(CommandHandlerMixin, Star):
                 auto_send=auto_send,
                 gif_requested=gif_requested,
                 generator=resolved_generator,
+                personas=list(personas or []),
+                requested_reference_mode=requested_reference_mode,
+                outfit_reference_count=outfit_reference_count,
+                outfit_reference_strength=outfit_reference_strength,
+                nai_clean_context=nai_clean_context,
             )
 
         try:
@@ -875,6 +960,8 @@ class ImageGenerationPlugin(CommandHandlerMixin, Star):
                 requested_count=image_count,
                 aspect_ratio=aspect_ratio,
                 resolution=resolution,
+                target_canvas=target_canvas,
+                size_sources=resolved_size_sources,
                 model=current_model,
                 preset=preset,
                 preset_label=preset_label,
@@ -891,6 +978,11 @@ class ImageGenerationPlugin(CommandHandlerMixin, Star):
                 gif_requested=gif_requested,
                 reference_image_paths=staged_ref_paths,
                 wakeup_meta=wakeup_meta,
+                nai_clean_context=nai_clean_context,
+                requested_reference_mode=requested_reference_mode,
+                outfit_reference_count=outfit_reference_count,
+                outfit_reference_strength=outfit_reference_strength,
+                reference_fingerprints=reference_fingerprints,
                 terminal_callback=self._handle_generation_task_terminal,
             )
         except BaseException:
@@ -1048,11 +1140,44 @@ class ImageGenerationPlugin(CommandHandlerMixin, Star):
             matched_presets,
             matched_personas,
             template_images,
+            prompt_clean_context,
         ) = self._parse_command_prompt_templates(prompt, aspect_ratio, resolution)
         if is_explicit_size(options.aspect_ratio):
             aspect_ratio = str(options.aspect_ratio)
         if is_explicit_size(options.resolution):
             resolution = str(options.resolution)
+        adapter_type = getattr(
+            getattr(session_generator, "adapter_config", None), "type", None
+        )
+        normalized_resolution, resolution_error = normalize_requested_resolution(
+            resolution, adapter_type
+        )
+        if resolution_error:
+            yield event.plain_result(f"❌ {resolution_error}")
+            return
+        if normalized_resolution is not None:
+            resolution = normalized_resolution
+        size_sources: dict[str, str] | None = None
+        if adapter_type == AdapterType.NOVELAI:
+            size_sources = infer_size_sources(
+                aspect_ratio=aspect_ratio,
+                resolution=resolution,
+                default_aspect_ratio=self.config_manager.default_aspect_ratio,
+                default_resolution=self.config_manager.default_resolution,
+                matched_presets=matched_presets,
+                presets=self.config_manager.presets,
+                explicit_aspect_ratio=(
+                    str(options.aspect_ratio)
+                    if is_explicit_size(options.aspect_ratio)
+                    else None
+                ),
+                explicit_resolution=(
+                    str(options.resolution)
+                    if is_explicit_size(options.resolution)
+                    else None
+                ),
+                explicit_source="user",
+            )
         preset_or_persona, preset_label = format_template_summary(
             matched_presets,
             matched_personas,
@@ -1069,6 +1194,15 @@ class ImageGenerationPlugin(CommandHandlerMixin, Star):
         quoted_text = await collect_quoted_text(event) if has_source else ""
         if quoted_text:
             prompt = f"{quoted_text}\n{prompt}".strip() if prompt else quoted_text
+            prompt_sources = list((prompt_clean_context or {}).get("sources") or [])
+            prompt_sources.insert(
+                0, {"source": "quoted_message", "text": quoted_text}
+            )
+            for source_index, source_item in enumerate(prompt_sources, 1):
+                if isinstance(source_item, dict):
+                    source_item["order"] = source_index
+            prompt_clean_context = dict(prompt_clean_context or {})
+            prompt_clean_context["sources"] = prompt_sources
 
         if not prompt:
             if has_source:
@@ -1115,20 +1249,46 @@ class ImageGenerationPlugin(CommandHandlerMixin, Star):
                 & ImageCapability.IMAGE_TO_IMAGE
             ):
                 try:
+                    template_images = filter_template_images_for_adapter(
+                        template_images,
+                        personas=matched_personas,
+                        generator=session_generator,
+                    )
                     images_data = await collect_command_reference_images(
                         self.image_processor,
                         event,
                         template_images,
                         task_id=task_id,
                     )
+                except ReferenceImageFetchError as exc:
+                    logger.warning(
+                        f"{log_prefix('Task', task_id)} {safe_log_text(str(exc), 240)}"
+                    )
+                    yield event.plain_result(
+                        f"❌ 必要参考图获取失败，已停止生图: {exc}"
+                    )
+                    return
                 except Exception as exc:
                     logger.error(
                         f"{log_prefix('Task', task_id)} 参考图准备失败: {safe_log_text(exc, 200)}",
                         exc_info=True,
                     )
-                    images_data = []
+                    yield event.plain_result(
+                        "❌ 参考图准备失败，已停止生图: "
+                        + safe_log_error_body(exc, 160)
+                    )
+                    return
 
             reference_image_count = len(images_data or [])
+            command_reference_mode = ""
+            if adapter_type == AdapterType.NOVELAI and images_data:
+                command_reference_mode = "nai_precise"
+            prompt_clean_context = add_reference_metadata(
+                prompt_clean_context,
+                generator=session_generator,
+                image_count=len(images_data or []),
+                reference_mode=command_reference_mode,
+            )
 
             self.create_generation_task(
                 task_id=task_id,
@@ -1138,6 +1298,7 @@ class ImageGenerationPlugin(CommandHandlerMixin, Star):
                 unified_msg_origin=event.unified_msg_origin,
                 aspect_ratio=aspect_ratio,
                 resolution=resolution,
+                size_sources=size_sources,
                 image_count=image_count,
                 is_usage_limit_admin=is_usage_limit_admin,
                 preset=preset_or_persona,
@@ -1147,6 +1308,7 @@ class ImageGenerationPlugin(CommandHandlerMixin, Star):
                 source_event=event,
                 gif_requested=gif_requested or options.gif_requested,
                 model=session_model_key,
+                nai_clean_context=prompt_clean_context or None,
             )
         except GenerationTaskCreationError as exc:
             yield event.plain_result(f"❌ 生图任务提交失败: {exc.message}")
@@ -1176,6 +1338,51 @@ class ImageGenerationPlugin(CommandHandlerMixin, Star):
         )
         if msg:
             yield event.plain_result(msg)
+
+    @filter.on_decorating_result(priority=230000)
+    async def drop_internal_task_note(self, event: AstrMessageEvent) -> None:
+        """Drop internal image-task notes if they ever become a reply."""
+        result = event.get_result()
+        if result is None:
+            return
+        text = result.get_plain_text()
+        if "[ImageGenerationTask]" in text and "do not send them again" in text:
+            logger.info(f"{LOG} 已拦截内部生图任务摘要，不发送给用户")
+            event.clear_result()
+
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @filter.command("提示词清洗")
+    async def cleaner_toggle_command(self, event: AstrMessageEvent):
+        """Toggle the prompt cleaner for future image requests."""
+        event.stop_event()
+        # 两种清洗器按当前会话生效的模型二选一：NovelAI 用 nai_prompt_cleaner，
+        # 其他模型用原有 prompt_cleaner。两个开关都只存在于 settings.json，
+        # 不能写 _config（原生面板配置里没有这些 key）。
+        origin = str(getattr(event, "unified_msg_origin", "") or "")
+        effective_model = ""
+        try:
+            _, effective_model, _ = self.get_generation_models(origin)
+        except Exception:
+            effective_model = ""
+        adapter_config = None
+        if effective_model:
+            try:
+                adapter_config = self.config_manager.resolve_adapter_config(
+                    effective_model
+                )
+            except Exception:
+                adapter_config = None
+        is_nai = getattr(adapter_config, "type", None) == AdapterType.NOVELAI
+        section = "nai_prompt_cleaner" if is_nai else "prompt_cleaner"
+        cfg = dict(self.config_manager._page_settings.get(section) or {})
+        enabled = not bool(cfg.get("enabled", True))
+        cfg["enabled"] = enabled
+        self.config_manager._page_settings[section] = cfg
+        self.config_manager._save_page_settings()
+        label = "NovelAI 提示词清洗" if is_nai else "提示词清洗"
+        yield event.plain_result(
+            f"✅ {label}已开启" if enabled else f"✅ {label}已关闭"
+        )
 
     @filter.command("生图模型")
     async def model_command(self, event: AstrMessageEvent):
@@ -1287,6 +1494,111 @@ class ImageGenerationPlugin(CommandHandlerMixin, Star):
         yield event.plain_result(
             f"✅ 当前会话模型已切换: {raw_model}\n"
             f"（仅本会话生效；发送 /生图模型 重置 可恢复跟随全局默认）"
+        )
+
+    async def _set_generation_option(
+        self, key: str, value: str, allowed: set[str]
+    ) -> str:
+        """Set one provider-level generation option and reload the adapter."""
+        # api_providers 归 settings.json 管（PAGE_CONFIG_KEYS）；_config 里那份是
+        # v2.0.0 迁移前的遗留副本，改了不生效。上游 manager 也是读 _page_settings。
+        provider_name = (
+            self.config_manager.adapter_config.name
+            if self.config_manager.adapter_config
+            else ""
+        )
+        providers = self.config_manager._page_settings.get("api_providers") or []
+        target = next((p for p in providers if p.get("name") == provider_name), None)
+        if target is None:
+            return "❌ 适配器未初始化"
+
+        label = {"quality": "生图质量", "complexity": "生图复杂度"}.get(key, key)
+        allowed_text = "/".join(sorted(allowed))
+
+        # 三态语义（provider 键 → 实际生效值）：
+        #   键不存在     = 继承 generation 段的默认值
+        #   键 == ""     = 显式不传，模型用服务端默认
+        #   键 == 具体值 = 显式设置
+        # 查询必须展示"实际会发什么"，否则 provider 没写 quality 时显示
+        # "未设置"、实际却发出 generation 默认值，会误导用户。
+        gen_cfg = self.config_manager._get_config_section("generation") or {}
+        inherited = str(gen_cfg.get(key) or "").strip()
+
+        def _describe() -> str:
+            if key not in target:
+                if inherited:
+                    return f"继承默认值 {inherited}（generation.{key}）"
+                return "未设置，不传给模型"
+            raw_value = str(target.get(key) or "").strip()
+            if not raw_value:
+                return "已清空，不传给模型（模型用服务端默认）"
+            return f"显式设置 {raw_value}"
+
+        if not value:
+            return (
+                f"{label}: {_describe()}\n"
+                f"可用: {allowed_text}\n"
+                f"设置: /{label} <值>    清空: /{label} 清空    恢复继承: /{label} 默认"
+            )
+
+        raw = value.strip().lower()
+        if raw in {"清空", "none"}:
+            # 保留键、置空串 = 显式不传
+            target[key] = ""
+        elif raw in {"默认", "reset"}:
+            # 删键 = 恢复继承 generation 段默认值（与"清空"区分开）
+            target.pop(key, None)
+        elif raw in allowed:
+            target[key] = raw
+        else:
+            return f"❌ 不支持的值: {value}\n可用: {allowed_text}、清空、默认"
+
+        self.config_manager._save_page_settings()
+        # 用上游的热应用入口：它会 reload 配置、detach 在途 adapter 再重建 generator，
+        # 直接 update_adapter 会关闭正在跑的请求。
+        try:
+            await self.apply_config_update()
+        except Exception as exc:
+            logger.error(f"{LOG} {label} 已写入配置但热应用失败: {exc}")
+            return (
+                f"⚠️ {label} 已保存为 {_describe()}，但热应用失败：{exc}\n"
+                "当前运行中的适配器仍是旧值，请重启插件或稍后重试。"
+            )
+
+        # 提示实际生效值：降级/跳过逻辑在 adapter 里，这里给出可预期结果。
+        note = ""
+        adapter = self.config_manager.adapter_config
+        model_name = str(getattr(adapter, "model", "") or "").lower() if adapter else ""
+        effective = str(target.get(key) or inherited or "").strip()
+        if key == "quality" and effective in {"xhigh", "max"} and model_name.startswith("gpt-image-2"):
+            if not (model_name.startswith("gpt-image-2.5") or model_name.startswith("gpt-image-2.6")):
+                note = "（该模型不支持此档，实际会降级为 high）"
+        if key == "complexity" and effective and not ("2.5" in model_name or "2.6" in model_name):
+            note = "（该模型不支持 complexity，实际不会发送）"
+        if effective and "-all" in model_name:
+            note = "（-all 渠道不发送该参数）"
+        return f"✅ {label}: {_describe()}{note}"
+
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @filter.command("生图质量")
+    async def quality_command(self, event: AstrMessageEvent, value: str = ""):
+        """View or switch the provider quality option."""
+        event.stop_event()
+        yield event.plain_result(
+            await self._set_generation_option(
+                "quality", value, {"auto", "low", "medium", "high", "xhigh", "max"}
+            )
+        )
+
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @filter.command("生图复杂度")
+    async def complexity_command(self, event: AstrMessageEvent, value: str = ""):
+        """View or switch the provider complexity option."""
+        event.stop_event()
+        yield event.plain_result(
+            await self._set_generation_option(
+                "complexity", value, {"low", "medium", "high"}
+            )
         )
 
     @filter.command("预设")

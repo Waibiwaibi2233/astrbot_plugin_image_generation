@@ -106,6 +106,7 @@ class PresetTemplate:
     aspect_ratio: str = ""
     resolution: str = ""
     image: str = ""
+    images: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -115,6 +116,8 @@ class PersonaTemplate:
     name: str
     prompt: str
     image: str = ""
+    images: list[str] = field(default_factory=list)
+    locked_tags: list[str] = field(default_factory=list)
 
 
 @dataclass

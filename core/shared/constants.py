@@ -35,8 +35,15 @@ DEFAULT_DOWNLOAD_TIMEOUT = 30
 """Default image download timeout in seconds."""
 
 DEFAULT_MAX_RETRY_ATTEMPTS = 3
-DEFAULT_NAI_MAX_RETRY_ATTEMPTS = 1
 """Default maximum retry attempts."""
+
+# NAI-only cleaner defaults. Keep independent from the legacy prompt_cleaner.
+DEFAULT_NAI_CLEANER_MODEL = "deepseek-flash"
+DEFAULT_NAI_CLEANER_REASONING_EFFORT = "high"
+DEFAULT_NAI_CLEANER_MAX_TOKENS = 32768
+DEFAULT_NAI_CLEANER_RESPONSE_FORMAT = "json_object"
+DEFAULT_NAI_CLEANER_ENABLED = False
+DEFAULT_NAI_MAX_RETRY_ATTEMPTS = 1
 
 DEFAULT_NON_RETRYABLE_STATUS_CODES = (400, 401, 403, 404, 405, 422)
 """Default non-retryable HTTP status codes."""
@@ -344,7 +351,18 @@ SUPPORTED_ASPECT_RATIOS = (
 
 # Supported resolutions.
 
-SUPPORTED_RESOLUTIONS = (UNSPECIFIED_OPTION, "1K", "1.5K", "2K", "4K")
+SUPPORTED_RESOLUTIONS = (
+    UNSPECIFIED_OPTION,
+    "1K",
+    "1.5K",
+    "2K",
+    "4K",
+    "832×1216",
+    "1216×832",
+    "1024×1024",
+    "512×768",
+    "768×512",
+)
 """Resolutions supported by tool parameters."""
 
 

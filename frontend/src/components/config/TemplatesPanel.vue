@@ -423,6 +423,21 @@
               />
             </ConfigField>
 
+            <ConfigField
+              v-if="editor.kind === 'persona'"
+              label="显式锁定标签（locked_tags，可选）"
+              description="每行一个需要原样保留的角色特征；仅用于 NovelAI 清洗器上下文。留空则不发送该字段。"
+            >
+              <v-textarea
+                v-model="editor.lockedTags"
+                placeholder="例如：银色短发&#10;眼镜&#10;红色发饰"
+                rows="3"
+                auto-grow
+                variant="outlined"
+                hide-details
+              />
+            </ConfigField>
+
             <div v-if="editor.kind === 'preset'" class="editor-grid">
               <ConfigField label="默认宽高比">
                 <v-select
@@ -599,6 +614,7 @@ const editor = reactive({
   aspectRatio: "",
   resolution: "",
   image: "",
+  lockedTags: "",
 });
 
 const aspectRatioItems = ASPECT_RATIO_OPTIONS;
@@ -883,12 +899,17 @@ function openEditor(kind, index) {
     editor.aspectRatio = "";
     editor.resolution = "";
     editor.image = firstImage(item.persona_image);
+    editor.lockedTags = (Array.isArray(item.locked_tags) ? item.locked_tags : [])
+      .map((tag) => String(tag || "").trim())
+      .filter(Boolean)
+      .join("\n");
   } else {
     editor.name = "";
     editor.prompt = "";
     editor.aspectRatio = "";
     editor.resolution = "";
     editor.image = "";
+    editor.lockedTags = "";
   }
   editor.open = true;
 }
@@ -944,6 +965,10 @@ function saveEditor() {
       persona_name: editor.name.trim(),
       persona_prompt: editor.prompt.trim(),
       persona_image: imageVal ? [imageVal] : [],
+      locked_tags: editor.lockedTags
+        .split(/\r?\n/)
+        .map((tag) => tag.trim())
+        .filter(Boolean),
     };
     const next = [...personaList.value];
     if (editor.index >= 0) {

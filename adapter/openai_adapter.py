@@ -352,6 +352,38 @@ class OpenAIAdapter(BaseImageAdapter):
         elif size := self._map_size(request.aspect_ratio, request.resolution):
             payload["size"] = size
 
+        if self.config.extra.get("force_size_auto"):
+            payload["size"] = "auto"
+
+        quality = str(self.config.extra.get("quality") or "").strip().lower()
+        model_name = str(self.model or "").lower()
+        if quality in {"xhigh", "max"} and model_name.startswith("gpt-image-2"):
+            # gpt-image-2（含日期快照）只有 low/medium/high/auto，2.5/2.6 才有 xhigh/max
+            if not (model_name.startswith("gpt-image-2.5") or model_name.startswith("gpt-image-2.6")):
+                quality = "high"
+        # 必须要求 model_name 非空：空名无法判断供应商能力，上游原本也不传
+        # quality 字段，盲目发送会被严格接口（如只认 standard/hd 的 dall-e-3）拒绝。
+        if (
+            quality
+            and model_name
+            and quality in {"auto", "low", "medium", "high", "xhigh", "max"}
+            and "-all" not in model_name
+        ):
+            payload["quality"] = quality
+
+        response_format = str(self.config.extra.get("response_format") or "").strip().lower()
+        if response_format in {"b64_json", "url"}:
+            payload["response_format"] = response_format
+
+        complexity = str(self.config.extra.get("complexity") or "").strip().lower()
+        if (
+            complexity
+            and complexity in {"low", "medium", "high"}
+            and ("2.5" in model_name or "2.6" in model_name)
+            and "-all" not in model_name
+        ):
+            payload["complexity"] = complexity
+
         return payload
 
     def _map_size(self, aspect_ratio: str | None, resolution: str | None) -> str | None:

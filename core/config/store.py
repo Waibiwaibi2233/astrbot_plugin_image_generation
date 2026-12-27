@@ -30,6 +30,11 @@ from ..shared.constants import (
     DEFAULT_MAX_QUEUED_GENERATION_TASKS,
     DEFAULT_MAX_RETRY_ATTEMPTS,
     DEFAULT_MAX_RUNNING_GENERATION_TASKS,
+    DEFAULT_NAI_CLEANER_ENABLED,
+    DEFAULT_NAI_CLEANER_MAX_TOKENS,
+    DEFAULT_NAI_CLEANER_MODEL,
+    DEFAULT_NAI_CLEANER_REASONING_EFFORT,
+    DEFAULT_NAI_CLEANER_RESPONSE_FORMAT,
     DEFAULT_NON_RETRYABLE_ERROR_KEYWORDS,
     DEFAULT_NON_RETRYABLE_STATUS_CODES,
     DEFAULT_PERSIST_GENERATED_IMAGES,
@@ -58,6 +63,8 @@ PAGE_CONFIG_KEYS: tuple[str, ...] = (
     "prompt_templates",
     "model_routing",
     *LEGACY_PANEL_KEYS,
+    "prompt_cleaner",
+    "nai_prompt_cleaner",
 )
 """Top-level keys owned by the plugin's standalone settings store."""
 
@@ -107,6 +114,11 @@ def default_page_settings() -> dict[str, Any]:
             "default_resolution": DEFAULT_RESOLUTION,
             "result_info_items": list(DEFAULT_RESULT_INFO_ITEMS),
             "start_task_message_template": GenerationSettings.start_task_message_template,
+            # quality/complexity/force_size_auto 故意不给默认值：
+            # 上游 v2.0.0 基线不含这三个键，adapter 原本不发送 quality 字段。
+            # 若这里补 "medium"/"high"，所有供应商（含 dall-e-3 这类只认
+            # standard/hd 的严格接口）都会被无条件塞入 quality=medium 而报错。
+            # 留空 = 不发送，由用户在 /生图质量 里显式开启。
         },
         "generation_runtime": {
             "timeout": DEFAULT_TIMEOUT,
@@ -161,6 +173,23 @@ def default_page_settings() -> dict[str, Any]:
             "persisted_image_limit": DEFAULT_PERSISTED_IMAGE_LIMIT,
             "resume_tasks_on_reload": DEFAULT_RESUME_TASKS_ON_RELOAD,
             "resume_task_max_age_minutes": DEFAULT_RESUME_TASK_MAX_AGE_MINUTES,
+        },
+        "prompt_cleaner": {
+            "enabled": False,
+            "base_url": "",
+            "model": "",
+            "api_key": "",
+            "timeout": 60,
+        },
+        "nai_prompt_cleaner": {
+            "enabled": DEFAULT_NAI_CLEANER_ENABLED,
+            "base_url": "https://api.deepseek.com",
+            "model": DEFAULT_NAI_CLEANER_MODEL,
+            "api_key": "",
+            "reasoning_effort": DEFAULT_NAI_CLEANER_REASONING_EFFORT,
+            "max_tokens": DEFAULT_NAI_CLEANER_MAX_TOKENS,
+            "response_format": DEFAULT_NAI_CLEANER_RESPONSE_FORMAT,
+            "timeout": 180,
         },
         "model_routing": {
             "enable_cross_channel_retry": DEFAULT_ENABLE_CROSS_CHANNEL_RETRY,

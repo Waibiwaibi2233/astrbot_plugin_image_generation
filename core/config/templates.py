@@ -36,11 +36,46 @@ def normalize_preset_size(value: Any) -> str:
     return "" if text == UNSPECIFIED_OPTION else text
 
 
+STYLE_INJECTIONS = {
+    "柔和 2.5D": (
+        "以纤细流畅的线条勾出可见轮廓，用低对比渐变表现色面起伏。亮带顺着可见纹理分段起伏，亮面与暗面柔和相接。"
+    ),
+    "水光质感": (
+        "可见表面的色泽通透，受光处映出小而柔亮的高光，亮点边缘渐融进底色。细密的反光沿可见纹理错落排开，顺着表面弧度由亮转暗。"
+    ),
+    "手绘厚涂": (
+        "宽笔触铺出相邻的明暗色块，叠色的边缘软硬相间。短笔触顺着可见形体的走势收锋，细部以较细的笔触刻画，轮廓清晰。"
+    ),
+    "写实照片": (
+        "入镜形体的比例自然，材质保留细微纹理与自然色差。环境光沿可见表面渐变，受光处的细纹清晰可辨。远近关系符合镜头透视，暗部带有手机成像的细微噪点。"
+    ),
+    "半写实插画": (
+        "整体保留插画感，入镜形体的比例接近写实。可见边缘的投影窄而柔，转面处的亮侧微微受光，暗侧渐融进相邻色面；局部高光柔亮，沿弧面渐淡，以连续的明暗过渡表现体积。"
+    ),
+}
+STYLE_INJECTION_KEYS = tuple(STYLE_INJECTIONS)
+
+
+def inject_style_body(scene: str, style: str | None) -> str:
+    """按所选档位把对应的画面描述拼到场景末尾；无有效档位则原样返回。"""
+    key = str(style or "").strip()
+    if not key:
+        return str(scene or "")
+    body = STYLE_INJECTIONS.get(key)
+    if not body:
+        return str(scene or "")
+    text = str(scene or "").strip()
+    if body in text:
+        return text
+    return (text + "\n" + body).strip() if text else body
+
+
 def build_generation_prompt(
     *,
     preset_prompts: list[str] | None = None,
     persona_prompts: list[str] | None = None,
     extra_prompt: str = "",
+    style: str | None = None,
 ) -> str:
     """Build a structured generation prompt from multiple sources.
 
@@ -55,7 +90,7 @@ def build_generation_prompt(
     """
     preset_parts = [part.strip() for part in preset_prompts or [] if part.strip()]
     persona_parts = [part.strip() for part in persona_prompts or [] if part.strip()]
-    extra_text = str(extra_prompt or "").strip()
+    extra_text = inject_style_body(str(extra_prompt or "").strip(), style)
 
     sections: list[tuple[str, list[str]]] = []
     if persona_parts:
@@ -158,7 +193,11 @@ def resolve_named_templates(
             ):
                 resolution = size
                 resolution_from_preset = True
-        if image := str(getattr(template, "image", "") or "").strip():
+        template_imgs = list(getattr(template, "images", []) or [])
+        if not template_imgs:
+            single = str(getattr(template, "image", "") or "").strip()
+            template_imgs = [single] if single else []
+        for image in template_imgs:
             template_images.append((template_image_label(kind, matched_name), image))
         matched_names.append(matched_name)
 
@@ -298,9 +337,11 @@ def extract_templates_from_prompt(
             if not resolution_from_preset and (size := preset.resolution.strip()):
                 resolution = size
                 resolution_from_preset = True
-            if preset.image:
+            for preset_image in (
+                getattr(preset, "images", []) or ([preset.image] if preset.image else [])
+            ):
                 template_images.append(
-                    (template_image_label("preset", original), preset.image)
+                    (template_image_label("preset", original), preset_image)
                 )
             matched_presets.append(original)
         else:
@@ -308,9 +349,11 @@ def extract_templates_from_prompt(
             persona_prompt = persona.prompt.strip()
             if persona_prompt:
                 persona_prompts.append(persona_prompt)
-            if persona.image:
+            for persona_image in (
+                getattr(persona, "images", []) or ([persona.image] if persona.image else [])
+            ):
                 template_images.append(
-                    (template_image_label("persona", original), persona.image)
+                    (template_image_label("persona", original), persona_image)
                 )
             matched_personas.append(original)
         index = end
@@ -441,11 +484,12 @@ class ConfigTemplateStoreMixin:
                 resolution = str(
                     item.get("preset_resolution") or item.get("resolution") or ""
                 ).strip()
-                image = self._parse_file_value(
+                images = self._parse_file_values(
                     item.get("preset_image")
                     or item.get("image")
                     or item.get("reference_image")
                 )
+                image = images[0] if images else ""
                 if name and (prompt or image or aspect_ratio or resolution):
                     presets[name] = PresetTemplate(
                         name=name,
@@ -453,6 +497,7 @@ class ConfigTemplateStoreMixin:
                         aspect_ratio=normalize_preset_size(aspect_ratio),
                         resolution=normalize_preset_size(resolution),
                         image=image,
+                        images=images,
                     )
         return presets
 
@@ -545,7 +590,11 @@ class ConfigTemplateStoreMixin:
                 "preset_aspect_ratio": preset.aspect_ratio,
                 "preset_resolution": preset.resolution,
                 # The file field is stored as a list, matching the dashboard.
-                "preset_image": [preset.image] if preset.image else [],
+                # 必须写出全部图：只写首图会在保存任意一个预设时把其余预设的
+                # 多参考图永久截断（_save_presets_config 会重写整个列表）。
+                "preset_image": list(
+                    getattr(preset, "images", None) or ([preset.image] if preset.image else [])
+                ),
             }
             for preset in self._plugin_config.presets.values()
         ]
@@ -563,13 +612,38 @@ class ConfigTemplateStoreMixin:
 
             name = str(item.get("persona_name") or item.get("name") or "").strip()
             prompt = str(item.get("persona_prompt") or item.get("prompt") or "").strip()
-            image = self._parse_file_value(
+            images = self._parse_file_values(
                 item.get("persona_image")
                 or item.get("image")
                 or item.get("reference_image")
             )
+            image = images[0] if images else ""
             if name and (prompt or image):
-                personas[name] = PersonaTemplate(name=name, prompt=prompt, image=image)
+                locked_tags: list[str] = []
+                raw_locked = item.get("locked_tags")
+                if raw_locked is None:
+                    raw_locked = item.get("persona_locked_tags")
+                if isinstance(raw_locked, str):
+                    raw_items = raw_locked.replace("，", ",").replace("、", ",").splitlines()
+                    raw_locked = [
+                        part
+                        for line in raw_items
+                        for part in line.split(",")
+                    ]
+                if isinstance(raw_locked, (list, tuple)):
+                    seen_locked: set[str] = set()
+                    for raw_tag in raw_locked:
+                        tag = str(raw_tag or "").strip()
+                        if tag and tag not in seen_locked:
+                            seen_locked.add(tag)
+                            locked_tags.append(tag)
+                personas[name] = PersonaTemplate(
+                    name=name,
+                    prompt=prompt,
+                    image=image,
+                    images=images,
+                    locked_tags=locked_tags,
+                )
         return personas
 
     def _parse_file_value(self, raw: Any) -> str:
@@ -587,6 +661,42 @@ class ConfigTemplateStoreMixin:
                     return parsed
         return ""
 
+    # 一个文件描述对象里的候选定位字段，按优先级排列。
+    # 同一对象只能取一个：{path:'/a.png', name:'a.png'} 是同一个文件，
+    # 若把 path 和 name 都收下就会变成两张参考图（其中一张是无法解析的
+    # 裸文件名），既浪费额度也可能让请求失败。
+    _FILE_KEY_ORDER = ("path", "file", "url", "name")
+
+    def _parse_file_values(self, raw: Any) -> list[str]:
+        """Extract every usable file path or URL from a file config value.
+
+        列表表示多文件；单个描述对象按 _FILE_KEY_ORDER 取第一个有值的定位字段。
+        """
+        values: list[str] = []
+        if isinstance(raw, str):
+            text = raw.strip()
+            if text:
+                values.append(text)
+        elif isinstance(raw, list):
+            for item in raw:
+                for parsed in self._parse_file_values(item):
+                    if parsed not in values:
+                        values.append(parsed)
+        elif isinstance(raw, dict):
+            for key in self._FILE_KEY_ORDER:
+                candidate = raw.get(key)
+                if isinstance(candidate, str):
+                    text = candidate.strip()
+                elif candidate is None:
+                    continue
+                else:
+                    text = ""
+                if text:
+                    if text not in values:
+                        values.append(text)
+                    break
+        return values
+
     def save_preset_template(
         self,
         *,
@@ -595,14 +705,20 @@ class ConfigTemplateStoreMixin:
         aspect_ratio: str = "",
         resolution: str = "",
         image: str = "",
+        images: list[str] | None = None,
     ) -> None:
         """Save a structured preset template and return nothing."""
+        single = str(image or "").strip()
+        multi = [str(x).strip() for x in (images or []) if str(x).strip()]
+        if not multi and single:
+            multi = [single]
         self._plugin_config.presets[name] = PresetTemplate(
             name=name,
             prompt=str(prompt or "").strip(),
             aspect_ratio=normalize_preset_size(aspect_ratio),
             resolution=normalize_preset_size(resolution),
-            image=str(image or "").strip(),
+            image=multi[0] if multi else single,
+            images=multi,
         )
         self._save_presets_config()
 

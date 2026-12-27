@@ -38,6 +38,9 @@ ADAPTER_EXTRA_DEFAULTS: dict[AdapterType, dict[str, Any]] = {
         "modalities": ["image", "text"],
     },
     AdapterType.OPENAI: {
+        "quality": "",
+        "complexity": "",
+        "force_size_auto": False,
         "enable_streaming": True,
         "output_format": "png",
         "auto_gif": False,
@@ -52,7 +55,10 @@ ADAPTER_EXTRA_DEFAULTS: dict[AdapterType, dict[str, Any]] = {
         "controller_model": "",
         "output_format": "",
     },
-    AdapterType.NOVELAI: {"negative_prompt": "", "quality_preset": "standard"},
+    AdapterType.NOVELAI: {
+        "negative_prompt": "",
+        "quality_preset": "standard",
+    },
 }
 LOG = log_prefix("Config")
 
@@ -92,7 +98,6 @@ class ConfigProviderParserMixin:
             else str(provider_item.get("base_url") or "").strip()
         )
         proxy = str(provider_item.get("proxy") or "").strip() or None
-
         # NAI is a paid per-request endpoint: never inherit the global 3-attempt
         # retry policy.  0/1 (and any override) resolve to a single paid attempt;
         # the adapter itself also refuses to auto-resubmit after timeout/loss.
@@ -154,7 +159,7 @@ class ConfigProviderParserMixin:
                 list(DEFAULT_NON_RETRYABLE_ERROR_KEYWORDS),
             ),
             capability_options=self._parse_capability_options(provider_item),
-            extra=self._parse_provider_extra(adapter_type, provider_item),
+            extra=self._parse_provider_extra(adapter_type, provider_item, gen_cfg),
         )
 
     def _parse_adapter_type(self, provider_item: dict[str, Any]) -> AdapterType | None:
@@ -200,13 +205,37 @@ class ConfigProviderParserMixin:
         self,
         adapter_type: AdapterType,
         provider_item: dict[str, Any],
+        gen_cfg: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Collect adapter-specific settings without changing parser code later."""
         extra = dict(ADAPTER_EXTRA_DEFAULTS.get(adapter_type, {}))
 
+        if adapter_type is AdapterType.OPENAI:
+            # quality/complexity/force_size_auto 属于 `generation` 段，但本函数收到的
+            # gen_cfg 实际是 `generation_runtime or generation`（见 manager.load 的
+            # fallback_runtime_cfg），generation_runtime 非空时就读不到这三个键。
+            # 因此显式从 generation 段取，避免依赖调用方传进来的那一段。
+            gen_opts = self._get_config_section("generation")
+            extra["quality"] = str(gen_opts.get("quality") or "").strip()
+            extra["complexity"] = str(gen_opts.get("complexity") or "").strip()
+            # 不能用 bool()：配置里若写成字符串 "false"/"0"，bool("false") 是 True，
+            # 会让 force_size_auto 意外开启、把用户指定的尺寸覆盖成 auto。
+            _raw_force = gen_opts.get("force_size_auto")
+            if isinstance(_raw_force, str):
+                extra["force_size_auto"] = _raw_force.strip().lower() in {
+                    "1", "true", "yes", "on",
+                }
+            else:
+                extra["force_size_auto"] = bool(_raw_force)
+
         for key in extra:
             if key in provider_item:
-                extra[key] = self._normalize_extra_value(provider_item[key])
+                raw_value = provider_item[key]
+                # 这些键必须是真 bool，否则字符串 "false" 会被当成真值
+                if key in {"force_size_auto"}:
+                    extra[key] = self._normalize_bool_extra(raw_value)
+                else:
+                    extra[key] = self._normalize_extra_value(raw_value)
 
         for key, value in provider_item.items():
             if key in PROVIDER_COMMON_FIELDS or key.startswith("__"):
@@ -222,6 +251,12 @@ class ConfigProviderParserMixin:
         if isinstance(value, str):
             return value.strip()
         return value
+
+    def _normalize_bool_extra(self, value: Any) -> bool:
+        """Parse a bool-ish adapter extra without the bool("false") trap."""
+        if isinstance(value, str):
+            return value.strip().lower() in {"1", "true", "yes", "on"}
+        return bool(value)
 
     def _match_adapter_config(
         self,

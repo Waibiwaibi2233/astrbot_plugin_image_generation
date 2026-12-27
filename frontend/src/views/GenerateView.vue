@@ -86,6 +86,55 @@
               density="comfortable"
               hide-details
             />
+            <template v-if="form.resolution === CUSTOM_RESOLUTION">
+              <div class="custom-resolution-row">
+                <v-text-field
+                  v-model="form.customWidth"
+                  type="number"
+                  min="64"
+                  max="1600"
+                  step="64"
+                  :label="t('form.customWidth', '宽度（px）')"
+                  :disabled="!supportsResolution"
+                  variant="outlined"
+                  density="comfortable"
+                  hide-details
+                />
+                <v-text-field
+                  v-model="form.customHeight"
+                  type="number"
+                  min="64"
+                  max="1600"
+                  step="64"
+                  :label="t('form.customHeight', '高度（px）')"
+                  :disabled="!supportsResolution"
+                  variant="outlined"
+                  density="comfortable"
+                  hide-details
+                />
+              </div>
+              <div class="field-hint custom-resolution-hint">
+                {{ t("form.customResolutionHint", "NovelAI：宽高 64–1600、64 的倍数，总像素 ≤ 1048576；按接口规格校验，最终以服务端为准。") }}
+              </div>
+              <div v-if="customResolutionError" class="custom-resolution-error">
+                {{ customResolutionError }}
+              </div>
+            </template>
+          </ConfigField>
+        </div>
+
+        <div v-if="supportsPreciseReference" class="reference-mode-row">
+          <ConfigField
+            label="参考方式（仅 NAI）"
+            description="自动：有参考图时默认用精准参考（Character，仅角色身份与外貌，不锁定画风与服装）；只有明确选择图生图才走 img2img。"
+          >
+            <v-select
+              v-model="form.referenceMode"
+              :items="referenceModeOptions"
+              variant="outlined"
+              density="comfortable"
+              hide-details
+            />
           </ConfigField>
         </div>
 
@@ -197,6 +246,83 @@
                 count: uploads.length,
               })
             }}
+          </div>
+        </div>
+
+        <div
+          v-if="supportsOutfitReference"
+          class="reference-section outfit-reference-section"
+        >
+          <v-file-input
+            v-model="outfitPendingFiles"
+            label="服装参考（Outfit Reference，仅 NAI）"
+            hint="可选：只参考图里的服装，与上面的普通参考图分开；强度范围 1.0–1.5。"
+            :disabled="!supportsImageToImage || uploadingOutfit"
+            :loading="uploadingOutfit"
+            accept="image/*"
+            multiple
+            chips
+            show-size
+            variant="outlined"
+            density="comfortable"
+            persistent-hint
+            prepend-icon=""
+            prepend-inner-icon="$image"
+            @update:model-value="handleOutfitFiles"
+          />
+
+          <ConfigField
+            :label="`服装参考强度：${Number(form.outfitReferenceStrength).toFixed(1)}`"
+            description="Outfit Reference 强度范围 1.0–1.5，默认 1.0。"
+          >
+            <v-slider
+              v-model="form.outfitReferenceStrength"
+              :min="1"
+              :max="1.5"
+              :step="0.1"
+              show-ticks="always"
+              tick-size="3"
+              color="primary"
+              hide-details
+            />
+          </ConfigField>
+
+          <div v-if="outfitUploads.length" class="reference-grid">
+            <div
+              v-for="upload in outfitUploads"
+              :key="upload.token"
+              class="reference-item"
+            >
+              <div
+                class="thumb reference-thumb"
+                title="点击查看大图"
+                @click="openReference(upload)"
+              >
+                <img
+                  v-if="upload.preview_url"
+                  :src="upload.preview_url"
+                  :alt="upload.filename"
+                />
+                <v-icon v-else icon="$image" size="18" />
+                <v-btn
+                  class="reference-remove"
+                  icon="$close"
+                  size="x-small"
+                  color="surface"
+                  variant="flat"
+                  title="移除服装参考图"
+                  @click.stop="removeOutfitUpload(upload.token)"
+                />
+              </div>
+              <div class="reference-name" :title="upload.filename">
+                {{ upload.filename }}
+              </div>
+              <div class="field-hint">{{ formatBytes(upload.size) }}</div>
+            </div>
+          </div>
+
+          <div v-if="outfitUploads.length" class="reference-count">
+            已选择 {{ outfitUploads.length }} 张服装参考图
           </div>
         </div>
       </div>
@@ -372,13 +498,30 @@ const form = reactive({
   imageCount: 1,
   aspectRatio: "",
   resolution: "",
+  customWidth: "",
+  customHeight: "",
+  referenceMode: "auto",
+  outfitReferenceStrength: 1,
 });
+
+const CUSTOM_RESOLUTION = "__custom__";
+const GENERIC_RESOLUTION_TIERS = new Set(["1K", "1.5K", "2K", "4K"]);
+const RESOLUTION_TITLES = {
+  "832×1216": "竖图 832×1216",
+  "1216×832": "横图 1216×832",
+  "1024×1024": "方图 1024×1024",
+  "512×768": "小图 512×768",
+  "768×512": "横向小图 768×512",
+};
 
 const selectedPresets = ref([]);
 const selectedPersonas = ref([]);
 const pendingFiles = ref([]);
 const uploads = ref([]);
 const uploading = ref(false);
+const outfitPendingFiles = ref([]);
+const outfitUploads = ref([]);
+const uploadingOutfit = ref(false);
 const submitting = ref(false);
 const results = ref([]);
 const lightbox = reactive({
@@ -408,6 +551,17 @@ const supportsAspectRatio = computed(
 const supportsResolution = computed(
   () => selectedModelCapabilities.value?.supports_resolution !== false,
 );
+const supportsCustomResolution = computed(
+  () =>
+    selectedModelCapabilities.value?.supports_custom_resolution === true,
+);
+const supportsPreciseReference = computed(
+  () =>
+    selectedModelCapabilities.value?.supports_precise_reference === true,
+);
+const supportsOutfitReference = computed(
+  () => selectedModelCapabilities.value?.supports_outfit_reference === true,
+);
 const supportsImageToImage = computed(
   () => selectedModelCapabilities.value?.supports_image_to_image !== false,
 );
@@ -436,13 +590,87 @@ const aspectRatioOptions = computed(() => [
   })),
 ]);
 
-const resolutionOptions = computed(() => [
-  automaticSize.value,
-  ...RESOLUTIONS.map((value) => ({
-    title: value === "不指定" ? t("form.unspecified", "不指定") : value,
-    value,
-  })),
+const resolutionOptions = computed(() => {
+  const values = RESOLUTIONS.filter(
+    (value) =>
+      !supportsCustomResolution.value ||
+      !GENERIC_RESOLUTION_TIERS.has(value),
+  );
+  const options = [
+    automaticSize.value,
+    ...values.map((value) => ({
+      title:
+        value === "不指定"
+          ? t("form.unspecified", "不指定")
+          : RESOLUTION_TITLES[value] || value,
+      value,
+    })),
+  ];
+  if (supportsCustomResolution.value) {
+    options.push({
+      title: t("form.customResolution", "自定义宽高…"),
+      value: CUSTOM_RESOLUTION,
+    });
+  }
+  return options;
+});
+
+const referenceModeOptions = computed(() => [
+  {
+    title: t("form.referenceModeAuto", "自动（有参考图时用 Character 精准参考）"),
+    value: "auto",
+  },
+  {
+    title: t("form.referenceModePrecise", "精准参考（Character，角色身份与外貌）"),
+    value: "precise",
+  },
+  {
+    title: t("form.referenceModeImg2img", "图生图（img2img）"),
+    value: "img2img",
+  },
 ]);
+
+const customResolutionError = computed(() => {
+  if (form.resolution !== CUSTOM_RESOLUTION) {
+    return "";
+  }
+  const width = Number(form.customWidth);
+  const height = Number(form.customHeight);
+  if (
+    !String(form.customWidth).trim() ||
+    !String(form.customHeight).trim() ||
+    !Number.isInteger(width) ||
+    !Number.isInteger(height)
+  ) {
+    return t("form.customResolutionRequired", "请填写整数宽度和高度");
+  }
+  if (width < 64 || height < 64 || width > 1600 || height > 1600) {
+    return t(
+      "form.customResolutionRange",
+      "宽高必须在 64–1600 像素之间",
+    );
+  }
+  if (width % 64 !== 0 || height % 64 !== 0) {
+    return t("form.customResolutionMultiple", "宽高必须是 64 的倍数");
+  }
+  if (width * height > 1048576) {
+    return t(
+      "form.customResolutionPixels",
+      "总像素不能超过 1048576",
+    );
+  }
+  return "";
+});
+
+const effectiveResolution = computed(() => {
+  if (form.resolution === CUSTOM_RESOLUTION) {
+    if (customResolutionError.value) {
+      return "";
+    }
+    return `${Number(form.customWidth)}×${Number(form.customHeight)}`;
+  }
+  return form.resolution || "";
+});
 
 const referenceHint = computed(() =>
   supportsImageToImage.value
@@ -454,6 +682,8 @@ const canSubmit = computed(
   () =>
     !submitting.value &&
     !uploading.value &&
+    !uploadingOutfit.value &&
+    !customResolutionError.value &&
     (form.prompt.trim().length > 0 ||
       selectedPresets.value.length > 0 ||
       selectedPersonas.value.length > 0),
@@ -508,6 +738,38 @@ function removeUpload(token) {
   uploads.value = uploads.value.filter((item) => item.token !== token);
 }
 
+async function handleOutfitFiles(files) {
+  const list = Array.isArray(files) ? files : files ? [files] : [];
+  if (!list.length) {
+    return;
+  }
+  uploadingOutfit.value = true;
+  try {
+    for (const file of list) {
+      const upload = await uploadFile("page/reference/upload", file);
+      outfitUploads.value.push({
+        ...upload,
+        preview_url: URL.createObjectURL(file),
+      });
+    }
+    notify("服装参考图已上传");
+  } catch (error) {
+    notify(error?.message || t("error.generic", "操作失败"), "error");
+  } finally {
+    uploadingOutfit.value = false;
+    outfitPendingFiles.value = [];
+  }
+}
+
+function removeOutfitUpload(token) {
+  releaseUploadPreviews(
+    outfitUploads.value.filter((item) => item.token === token),
+  );
+  outfitUploads.value = outfitUploads.value.filter(
+    (item) => item.token !== token,
+  );
+}
+
 async function submit() {
   if (!canSubmit.value) {
     return;
@@ -519,7 +781,16 @@ async function submit() {
       model: form.model || "",
       image_count: form.imageCount || 1,
       aspect_ratio: form.aspectRatio || undefined,
-      resolution: form.resolution || undefined,
+      resolution: effectiveResolution.value || undefined,
+      reference_mode: supportsPreciseReference.value
+        ? form.referenceMode
+        : undefined,
+      outfit_reference_tokens: supportsOutfitReference.value
+        ? outfitUploads.value.map((item) => item.token)
+        : undefined,
+      outfit_reference_strength: supportsOutfitReference.value
+        ? Number(form.outfitReferenceStrength)
+        : undefined,
       presets: selectedPresets.value,
       personas: selectedPersonas.value,
       reference_tokens: uploads.value.map((item) => item.token),
@@ -539,6 +810,8 @@ async function submit() {
     form.prompt = "";
     releaseUploadPreviews(uploads.value);
     uploads.value = [];
+    releaseUploadPreviews(outfitUploads.value);
+    outfitUploads.value = [];
     selectedPresets.value = [];
     selectedPersonas.value = [];
   } catch (error) {
@@ -665,6 +938,15 @@ watch(
   { immediate: true },
 );
 
+watch(supportsCustomResolution, (supported) => {
+  if (supported && GENERIC_RESOLUTION_TIERS.has(form.resolution)) {
+    form.resolution = "";
+  }
+  if (!supported && form.resolution === CUSTOM_RESOLUTION) {
+    form.resolution = "";
+  }
+});
+
 onMounted(() => {
   if (results.value.some((task) => task.active)) {
     startPolling();
@@ -674,6 +956,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   stopPolling();
   releaseUploadPreviews(uploads.value);
+  releaseUploadPreviews(outfitUploads.value);
 });
 </script>
 
@@ -1007,5 +1290,35 @@ onBeforeUnmount(() => {
   .tags-grid {
     grid-template-columns: 1fr;
   }
+}
+
+.custom-resolution-row {
+  display: flex;
+  gap: 10px;
+  margin-top: 8px;
+  flex-wrap: wrap;
+}
+
+.custom-resolution-row > * {
+  flex: 1 1 120px;
+}
+
+.custom-resolution-hint {
+  margin-top: 6px;
+}
+
+.custom-resolution-error {
+  margin-top: 6px;
+  font-size: 12px;
+  color: rgb(var(--v-theme-error));
+}
+
+.reference-mode-row {
+  max-width: 360px;
+  margin-bottom: 12px;
+}
+
+.outfit-reference-section {
+  margin-top: 16px;
 }
 </style>

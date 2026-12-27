@@ -21,7 +21,7 @@ from ..adapters.generator import create_adapter
 from ..api.submission import submit_image_generation
 from ..generation.image_processor import GENERATED_IMAGE_EXTENSIONS, ensure_image_dir
 from ..shared.logging import safe_log_text
-from ..shared.types import ImageCapability
+from ..shared.types import AdapterType, ImageCapability
 from ..tasks.models import GenerationTaskRecord
 from .config_api import PageConfigMixin
 from .payload import PagePayloadMixin
@@ -180,6 +180,9 @@ class ImageGenerationPageAPI(PageConfigMixin, PagePayloadMixin, PageStatsMixin):
                 "supports_resolution": bool(
                     provider_capabilities & ImageCapability.RESOLUTION
                 ),
+                "supports_custom_resolution": provider.type == AdapterType.NOVELAI,
+                "supports_precise_reference": provider.type == AdapterType.NOVELAI,
+                "supports_outfit_reference": provider.type == AdapterType.NOVELAI,
             }
             provider_name = provider.name.strip()
             for model in provider.available_models:
@@ -221,6 +224,15 @@ class ImageGenerationPageAPI(PageConfigMixin, PagePayloadMixin, PageStatsMixin):
                     capabilities & ImageCapability.ASPECT_RATIO
                 ),
                 "supports_resolution": bool(capabilities & ImageCapability.RESOLUTION),
+                "supports_custom_resolution": bool(
+                    adapter_config and adapter_config.type == AdapterType.NOVELAI
+                ),
+                "supports_precise_reference": bool(
+                    adapter_config and adapter_config.type == AdapterType.NOVELAI
+                ),
+                "supports_outfit_reference": bool(
+                    adapter_config and adapter_config.type == AdapterType.NOVELAI
+                ),
                 "presets": [
                     {
                         "name": name,
@@ -610,14 +622,58 @@ class ImageGenerationPageAPI(PageConfigMixin, PagePayloadMixin, PageStatsMixin):
         aspect_ratio = str(payload.get("aspect_ratio") or "").strip() or None
         resolution = str(payload.get("resolution") or "").strip() or None
         model = str(payload.get("model") or "").strip()
+        reference_mode = str(payload.get("reference_mode") or "auto").strip().lower() or "auto"
+        if reference_mode not in {"auto", "precise", "img2img"}:
+            reference_mode = "auto"
         presets = payload.get("presets") or None
         personas = payload.get("personas") or None
-        upload_tokens = payload.get("reference_tokens") or []
-        reference_sources = [
-            str(path)
-            for token in upload_tokens
-            if (path := self._uploaded_image_path(str(token)))
-        ]
+        # A stale/unknown upload token must be a hard 400 before any task,
+        # quota reservation, or paid request is attempted.  Silently dropping
+        # one would change the user's reference set behind their back.
+        token_groups: dict[str, list[str]] = {}
+        for field_name in ("reference_tokens", "outfit_reference_tokens"):
+            raw_tokens = payload.get(field_name)
+            if raw_tokens is None:
+                tokens: list[Any] = []
+            elif not isinstance(raw_tokens, list):
+                return error_response(
+                    f"{field_name} 必须为字符串数组",
+                    status_code=400,
+                    data={
+                        "code": "invalid_reference_token",
+                        "field": field_name,
+                    },
+                )
+            else:
+                tokens = raw_tokens
+            invalid_tokens: list[str] = []
+            resolved_tokens: list[str] = []
+            for index, token in enumerate(tokens):
+                label = f"{field_name}[{index}]"
+                if not isinstance(token, str) or not token.strip():
+                    invalid_tokens.append(label)
+                    continue
+                path = self._uploaded_image_path(token)
+                if path is None:
+                    invalid_tokens.append(label)
+                else:
+                    resolved_tokens.append(str(path))
+            if invalid_tokens:
+                return error_response(
+                    "参考图 token 已失效或不合法: "
+                    + ", ".join(invalid_tokens)
+                    + "；请重新上传后再试",
+                    status_code=400,
+                    data={
+                        "code": "invalid_reference_token",
+                        "field": field_name,
+                        "invalid_tokens": invalid_tokens,
+                    },
+                )
+            token_groups[field_name] = resolved_tokens
+        reference_sources = token_groups["reference_tokens"]
+        outfit_reference_sources = token_groups["outfit_reference_tokens"]
+        outfit_reference_strength = payload.get("outfit_reference_strength", 1.0)
         # Page generation runs from Dashboard auth context. Prefer the signed-in
         # WebUI username so overview statistics can attribute tasks correctly.
         webui_username = str(getattr(request, "username", None) or "").strip()
@@ -638,6 +694,9 @@ class ImageGenerationPageAPI(PageConfigMixin, PagePayloadMixin, PageStatsMixin):
             personas=personas,
             is_admin=True,
             requested_model=model,
+            reference_mode=reference_mode,
+            outfit_reference_sources=outfit_reference_sources,
+            outfit_reference_strength=outfit_reference_strength,
         )
         if not result.ok:
             return error_response(

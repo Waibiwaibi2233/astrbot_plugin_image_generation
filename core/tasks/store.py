@@ -128,11 +128,26 @@ class GenerationTaskStore:
             "conversation_id": record.conversation_id,
             "prompt_summary": record.prompt_summary,
             "prompt": record.prompt or "",
+            "cleaned_prompt": record.cleaned_prompt or "",
+            "cleaned_negative_prompt": record.cleaned_negative_prompt or "",
+            "requested_reference_mode": record.requested_reference_mode,
+            "effective_reference_mode": record.effective_reference_mode,
+            "outfit_reference_count": record.outfit_reference_count,
+            "outfit_reference_strength": record.outfit_reference_strength,
+            "reference_fingerprints": list(record.reference_fingerprints),
+            "reference_state_version": record.reference_state_version,
+            "nai_clean_status": record.nai_clean_status,
+            "nai_cleaner_meta": dict(record.nai_cleaner_meta)
+            if record.nai_cleaner_meta
+            else {},
+            "nai_generation_attempted": record.nai_generation_attempted,
             "reference_image_count": record.reference_image_count,
             "requested_count": record.requested_count,
             "result_count": record.result_count,
             "aspect_ratio": record.aspect_ratio,
             "resolution": record.resolution,
+            "target_canvas": dict(record.target_canvas or {}),
+            "size_sources": dict(record.size_sources or {}),
             "model": record.model,
             "preset": record.preset,
             "preset_label": record.preset_label,
@@ -169,6 +184,9 @@ class GenerationTaskStore:
             "gif_requested": record.gif_requested,
             "reference_image_paths": list(record.reference_image_paths),
             "wakeup_meta": dict(record.wakeup_meta) if record.wakeup_meta else {},
+            "nai_clean_context": (
+                dict(record.nai_clean_context) if record.nai_clean_context else {}
+            ),
         }
 
     def item_to_dict(self, item: GenerationTaskItem) -> dict[str, Any]:
@@ -217,6 +235,41 @@ class GenerationTaskStore:
             conversation_id=str(raw_record.get("conversation_id") or "").strip(),
             prompt_summary=safe_log_text(raw_record.get("prompt_summary") or "", 80),
             prompt=str(raw_record.get("prompt") or ""),
+            cleaned_prompt=str(raw_record.get("cleaned_prompt") or ""),
+            cleaned_negative_prompt=str(
+                raw_record.get("cleaned_negative_prompt") or ""
+            ),
+            requested_reference_mode=str(
+                raw_record.get("requested_reference_mode") or "auto"
+            ),
+            effective_reference_mode=str(
+                raw_record.get("effective_reference_mode") or ""
+            ),
+            outfit_reference_count=self._safe_int(
+                raw_record.get("outfit_reference_count"), 0, 0
+            ),
+            outfit_reference_strength=(
+                float(raw_record.get("outfit_reference_strength"))
+                if isinstance(
+                    raw_record.get("outfit_reference_strength"), (int, float)
+                )
+                else 1.0
+            ),
+            reference_fingerprints=self._safe_str_list(
+                raw_record.get("reference_fingerprints")
+            ),
+            reference_state_version=self._safe_int(
+                raw_record.get("reference_state_version"), 0, 0
+            ),
+            nai_clean_status=str(raw_record.get("nai_clean_status") or ""),
+            nai_cleaner_meta=(
+                dict(raw_record.get("nai_cleaner_meta") or {})
+                if isinstance(raw_record.get("nai_cleaner_meta"), dict)
+                else {}
+            ),
+            nai_generation_attempted=bool(
+                raw_record.get("nai_generation_attempted", False)
+            ),
             reference_image_count=self._safe_int(
                 raw_record.get("reference_image_count"),
                 0,
@@ -225,6 +278,20 @@ class GenerationTaskStore:
             requested_count=requested_count,
             aspect_ratio=str(raw_record.get("aspect_ratio") or ""),
             resolution=str(raw_record.get("resolution") or ""),
+            target_canvas=(
+                dict(raw_record.get("target_canvas") or {})
+                if isinstance(raw_record.get("target_canvas"), dict)
+                else {}
+            ),
+            size_sources=(
+                {
+                    str(k): str(v)
+                    for k, v in (raw_record.get("size_sources") or {}).items()
+                    if isinstance(k, str) and isinstance(v, str)
+                }
+                if isinstance(raw_record.get("size_sources"), dict)
+                else {}
+            ),
             model=str(raw_record.get("model") or ""),
             preset=(
                 str(raw_record.get("preset")) if raw_record.get("preset") else None
@@ -287,6 +354,11 @@ class GenerationTaskStore:
             wakeup_meta=(
                 dict(raw_record.get("wakeup_meta") or {})
                 if isinstance(raw_record.get("wakeup_meta"), dict)
+                else {}
+            ),
+            nai_clean_context=(
+                dict(raw_record.get("nai_clean_context") or {})
+                if isinstance(raw_record.get("nai_clean_context"), dict)
                 else {}
             ),
         )

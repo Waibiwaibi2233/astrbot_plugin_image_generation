@@ -6,4 +6,9 @@ dev/
 .ruff_cache/
 data/
 TODO.md
-tests/
+.env
+.env.*
+*.pem
+*.key
+*.log
+secrets/
