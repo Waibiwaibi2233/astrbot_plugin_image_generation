@@ -1,16 +1,37 @@
 # 通用生图插件 · 社区增强版 (Image Generation)
 
-> 非官方社区增强版，基于 [Railgun19457/astrbot_plugin_image_generation](https://github.com/Railgun19457/astrbot_plugin_image_generation) v2.2.3（上游 master 提交 `afd44b9`）。保留原作者与贡献者署名，以及 AGPL-3.0 许可证。本分支修改日期：2026-12-24。请勿与上游官方发布混淆。
+> 非官方社区增强版，基于 [Railgun19457/astrbot_plugin_image_generation](https://github.com/Railgun19457/astrbot_plugin_image_generation) v2.2.3（上游 master 提交 `afd44b9`）。保留原作者与贡献者署名，以及 AGPL-3.0 许可证。本分支文档更新日期：2026-12-27。请勿与上游官方发布混淆。
 >
 > 新增功能：NovelAI V5 兼容接口、独立可选的 NAI 提示词优化器、画幅来源优先级和画布校验、角色/服装精准参考、本地画风配方及质量检查、会话模型选择权限和 NAI 任务诊断；保留其他供应商和原审核机制。详见 [社区版配置与使用](docs/community-novelai.md)。没有预置第三方中转、私人角色或画师名单；API 密钥和服务地址由部署者自行配置。
 
 面向 AstrBot 的通用图像生成插件，支持多供应商、文生图、图生图、LLM 工具调用、预设/人设、任务队列、限流、历史记录和安全审核。
 
-### 社区版更新：规划与提示词处理
+## NovelAI V5 适配器（社区增强）
 
-社区版更新：NovelAI 的对话工具忠实传递需求，独立规划器选择唯一画风配方并设计未指定的细节，清洗器补足场景正负提示词，程序保留配方权重并拼装、去重、检查实际 token。已配置的文本服务用于规划与清洗；未开启时使用本地兼容配方，无额外 LLM 调用。GPT Image 的独立流程保持不变。
+为 AstrBot 增加面向 ACG 插画的 NovelAI V5 兼容接口，让自然语言生图、角色参考和本地画风配方共用原插件的任务队列与管理界面，无需切换到另一个插件。
 
-自拍、他拍、对镜自拍为机器人主体专属预设。公开版仅附原创通用美术标签示例，无私人画师名单、角色和第三方配方；支持部署者提供自己的本地配方目录。具体配置见[社区版配置与使用](docs/community-novelai.md)。
+**主要特性**
+
+- **文生图、图生图与精准参考**：支持自定义输出画幅、普通参考图重绘强度（默认 0.55），并分别处理角色身份与服装参考；参考图不会强制决定输出画布。
+- **独立的提示词处理**：可选规划器与 NAI 清洗器，将自然语言转成正向、负向提示词，选择一套本地美术配方；程序负责拼装、跨段去重、权重格式与 token 检查。GPT Image 等适配器保持原有独立流程。
+- **本地画风配方**：公开版附九条通用美术标签示例，支持使用自己的本地配方目录；保留原配方内部权重，不依赖私人画师名单或外部配方网站。
+- **稳定的任务执行和诊断**：固定 28 Steps、CFG 6、Euler Ancestral、Karras；支持画布校验、响应大小限制、图片格式验证以及任务级参数和 Seed 诊断（以服务返回为准）。
+
+自拍、他拍、对镜自拍可作为机器人主体专属预设，不影响其他人物或风景的独立生图。
+
+**快速配置**
+
+1. 在插件控制台选择 **NovelAI** 供应商模板（适配器 `novelai`）。
+2. 填写自己有权使用的兼容 API 地址与 Bearer 密钥，模型默认 `nai-diffusion-5-full`，具体兼容性和计费以服务商为准。公开版不预置中转服务器或密钥。
+3. 按需求配置参考图重绘强度、画幅与 NAI 优化器；优化器默认关闭，可独立启用，不影响其他生图模型。
+4. 使用 `/生图模型` 选择 NovelAI，再用自然语言或指令提交绘制需求。
+
+```text
+/生图 雨后森林中的古老石桥，清透水彩插画 2:3
+/生图 阳光透过书店窗户，温暖的手绘插画 3:2
+```
+
+详细的配置项、独立清洗器与本地配方格式见 [NovelAI 社区版配置与使用](docs/community-novelai.md)。
 
 ## 功能
 
@@ -53,12 +74,14 @@
 | `codex_oauth` | OpenAI Codex OAuth（内置 PKCE 授权） | ✅ | ✅ | 宽高比 | 控制台直接登录 OpenAI 账号调用 GPT Image 与多图编辑，无需 API Key，详见 [Codex OAuth 配置](docs/codex-oauth.md)。 |
 | `modelscope` | API-Inference + 任务轮询 | ✅ | 按配置 | 按配置 | 异步提交与轮询，详见 [ModelScope 配置](docs/modelscope.md)。 |
 | `custom_http` | 自定义 HTTP JSON 接口 | ✅ | ✅ | ✅ | 高级模板，详见 [自定义 HTTP 配置](docs/custom-http.md)。 |
+| `novelai` | NovelAI V5 兼容 `/ai/generate-image` | ✅ | ✅ | ✅ | 独立正负提示词、角色与服装参考、本地画风配方，详见 [配置](docs/community-novelai.md)。 |
 | `comfyui` | ComfyUI `/prompt` + `/history` | ✅ | 按配置 | 按配置 | 上传 API 格式工作流并轮询结果，详见 [ComfyUI 配置](docs/comfyui.md)。 |
 
 > 能力以“模型能力”配置为准。未勾选的能力不会在请求中使用，LLM 工具参数也会按当前能力动态隐藏。
 
 ## 文档
 > 具体配置细节见如下文件（如在AstrBot打不开，可以到仓库查看）
+- [NovelAI V5 社区版专属配置](docs/community-novelai.md) — 接口接入、提示词优化、配方目录、任务诊断。
 - [配置说明](docs/configuration.md)：所有配置项、默认值、占位符与适配器专属参数。
 - [使用说明](docs/usage.md)：尺寸参数识别、引用/转发取词、任务体系。
 - 接口配置：[ModelScope](docs/modelscope.md) · [Codex Responses](docs/codex-responses.md) · [Codex OAuth](docs/codex-oauth.md) · [自定义 HTTP](docs/custom-http.md) · [ComfyUI](docs/comfyui.md)
